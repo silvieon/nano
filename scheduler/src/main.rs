@@ -1,3 +1,4 @@
+mod call_plane;
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read},
@@ -67,6 +68,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== nano scheduler ===");
     println!("plan version: {}", plan.version);
     println!("tasks: {}", plan.tasks.len());
+    println!(
+        "execution: {}",
+        if std::env::var_os("NANO_CALL_PLANE_ADDR").is_some() {
+            "call-plane"
+        } else {
+            "simulation"
+        }
+    );
     println!();
 
     let state = RuntimeState {
@@ -206,81 +215,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("         args: {}", task.arguments);
                 }
 
+                let live_address = std::env::var("NANO_CALL_PLANE_ADDR").ok();
                 let outcomes = simulated_outcomes(&task.arguments);
                 let mut attempt = 0usize;
 
                 loop {
                     attempt += 1;
 
-                    println!(
-                        "ATTEMPT  {}  #{}",
-                        task.id,
-                        attempt
-                    );
+                    println!("ATTEMPT  {}  #{}", task.id, attempt);
 
-                    /*
-                     * Simulation only.
-                     *
-                     * The real call plane will eventually replace
-                     * this sleep with an actual gRPC invocation.
-                     */
-                    sleep(Duration::from_millis(250)).await;
-
-                    let outcome = outcomes
-                        .get(attempt - 1)
-                        .map(String::as_str)
-                        .unwrap_or("success");
-
-                    if outcome == "success" {
-                        state_clone
-                            .states
-                            .lock()
-                            .await
-                            .insert(
-                                task.id.clone(),
-                                State::Succeeded,
-                            );
-
-                        println!("DONE     {}", task.id);
-                        break;
-                    }
-
-                    let failure_class =
-                        simulated_failure_class(&task.arguments);
-
-                    println!(
-                        "FAIL     {}  attempt={} class={}",
-                        task.id,
-                        attempt,
-                        failure_class
-                    );
-
-                    let retries_used = (attempt - 1) as u32;
-
-                    if failure_class == "transient"
-                        && retries_used < task.retry_limit
-                    {
-                        println!(
-                            "RETRY    {}  next_attempt={} remaining={}",
-                            task.id,
-                            attempt + 1,
-                            task.retry_limit - retries_used
-                        );
-
-                        continue;
-                    }
-
-                    state_clone
-                        .states
-                        .lock()
+                    let result = if let Some(address) = &live_address {
+                        call_plane::execute(
+                            address,
+                            &task.id,
+                            &task.service,
+                            &task.operation,
+                            &task.arguments,
+                            task.timeout_ms,
+                        )
                         .await
-                        .insert(
-                            task.id.clone(),
-                            State::Failed,
-                        );
+                        .map_err(|failure| (failure.code, failure.message, failure.retryable))
+                    } else {
+                        sleep(Duration::from_millis(250)).await;
+                        let outcome = outcomes.get(attempt - 1).map(String::as_str).unwrap_or("success");
+                        if outcome == "success" {
+                            Ok(serde_json::json!({"simulated": true}))
+                        } else {
+                            Err((
+                                "SIMULATED_FAILURE".to_string(),
+                                format!("simulated {} failure", simulated_failure_class(&task.arguments)),
+                                simulated_failure_class(&task.arguments) == "transient",
+                            ))
+                        }
+                    };
 
-                    println!("FAILED   {}", task.id);
-                    break;
+                    match result {
+                        Ok(output) => {
+                            println!("OUTPUT   {}  {}", task.id, output);
+                            state_clone.states.lock().await.insert(task.id.clone(), State::Succeeded);
+                            println!("DONE     {}", task.id);
+                            break;
+                        }
+                        Err((code, message, retryable)) => {
+                            println!("FAIL     {}  attempt={} code={} retryable={} message={}", task.id, attempt, code, retryable, message);
+                            let retries_used = (attempt - 1) as u32;
+                            if retryable && retries_used < task.retry_limit {
+                                println!("RETRY    {}  next_attempt={} remaining={}", task.id, attempt + 1, task.retry_limit - retries_used);
+                                continue;
+                            }
+                            state_clone.states.lock().await.insert(task.id.clone(), State::Failed);
+                            println!("FAILED   {}", task.id);
+                            break;
+                        }
+                    }
                 }
             }));
         }
