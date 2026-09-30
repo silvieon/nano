@@ -25,6 +25,10 @@ Human request
 └─────────┬─────────┘
           │
           ▼
+┌───────────────────┐
+│     Call Plane    │  transport, routing, capabilities
+└─────────┬─────────┘
+          ▼
    Tools / Daemons
 ```
 
@@ -33,6 +37,8 @@ The LLM is responsible for deciding **what should happen**. The runtime is respo
 ## Current status
 
 Nano currently has a working vertical slice from human-readable requests through the Python orchestrator and plan compiler into a Rust scheduler.
+
+The runtime boundary now includes a first call-plane implementation. The Rust scheduler can route live tasks through `NANO_CALL_PLANE_ADDR`, while the call plane exposes semantic capabilities such as `filesystem.read`, `http.request`, and `web.search`.
 
 The current development interface is:
 

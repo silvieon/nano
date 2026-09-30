@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package nano.v1;
+
+service CallPlane {
+  rpc Execute(CallRequest) returns (stream CallEvent);
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (Capabilities);
+  rpc WatchCapabilities(WatchCapabilitiesRequest) returns (stream CapabilityUpdate);
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+}
+
+message CallRequest {
+  string call_id = 1;
+  string task_id = 2;
+  string service = 3;
+  string operation = 4;
+  bytes arguments = 5;
+  uint64 timeout_ms = 6;
+}
+
+enum CallEventKind {
+  CALL_EVENT_KIND_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  RUNNING = 2;
+  HEARTBEAT = 3;
+  PROGRESS = 4;
+  OUTPUT = 5;
+  COMPLETED = 6;
+  FAILED = 7;
+  CANCELLED = 8;
+}
+
+message CallEvent {
+  string call_id = 1;
+  CallEventKind kind = 2;
+
+  oneof payload {
+    bytes output = 3;
+    CallError error = 4;
+    Progress progress = 5;
+  }
+}
+
+message Progress {
+  double fraction = 1;
+  string message = 2;
+}
+
+message CallError {
+  string category = 1;
+  string code = 2;
+  string message = 3;
+  bool retryable = 4;
+  bytes details = 5;
+}
+
+message GetCapabilitiesRequest {}
+
+message WatchCapabilitiesRequest {}
+
+message Capabilities {
+  uint64 generation = 1;
+  repeated Capability capabilities = 2;
+}
+
+message Capability {
+  string service = 1;
+  string operation = 2;
+  string description = 3;
+  string input_schema = 4;
+  string output_schema = 5;
+  bool long_running = 6;
+  bool supports_progress = 7;
+  bool supports_heartbeat = 8;
+  bool supports_cancel = 9;
+}
+
+message CapabilityUpdate {
+  uint64 generation = 1;
+  repeated Capability added = 2;
+  repeated Capability removed = 3;
+}
+
+message CancelRequest {
+  string call_id = 1;
+}
+
+message CancelResponse {
+  bool accepted = 1;
+}
