@@ -1,0 +1,13 @@
+{
+  "outcome": "failure",
+  "exit_code": 1,
+  "task": "bad-read",
+  "error_code": "INVALID_ARGUMENT",
+  "retryable": false,
+  "attempts": 1,
+  "require_trace": [
+    "FAIL     bad-read  attempt=1 code=INVALID_ARGUMENT retryable=false",
+    "FAILED   bad-read"
+  ],
+  "forbid_trace": ["RETRY    bad-read"]
+}

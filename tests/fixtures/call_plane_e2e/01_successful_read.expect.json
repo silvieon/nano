@@ -1,0 +1,12 @@
+{
+  "outcome": "success",
+  "exit_code": 0,
+  "task": "read-file",
+  "require_trace": [
+    "execution: call-plane",
+    "START    read-file  [filesystem:read]",
+    "OUTPUT   read-file  {\"content\":\"hello from corpus\\n\"}",
+    "DONE     read-file",
+    "scheduler: plan complete"
+  ]
+}

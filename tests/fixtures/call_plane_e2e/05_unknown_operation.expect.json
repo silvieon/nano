@@ -1,0 +1,1 @@
+{"outcome":"failure","exit_code":1,"task":"explode","error_code":"CAPABILITY_UNAVAILABLE","retryable":false,"attempts":1,"require_trace":["FAIL     explode  attempt=1 code=CAPABILITY_UNAVAILABLE retryable=false","FAILED   explode"],"forbid_trace":["RETRY    explode"]}

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "read-missing",
+      "service": "filesystem",
+      "operation": "read",
+      "arguments": {"path": "missing.txt"},
+      "depends_on": [],
+      "timeout_ms": 30000,
+      "retry_limit": 3
+    }
+  ]
+}

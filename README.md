@@ -1,175 +1,194 @@
 # Nano
 
-Nano is a distributed, agentic execution runtime designed to turn human-readable requests into executable, observable work.
+Nano is a distributed, agentic execution runtime designed to turn human-readable requests into **executable, observable, and recoverable work**.
 
-The core architecture separates **semantic reasoning** from **deterministic execution**:
+The central design principle is a strict separation between **semantic reasoning** and **deterministic execution**. An LLM decides what work should be done; structured intermediary representations translate that intent into an execution plan; a deterministic runtime schedules the work; and concrete tools execute behind a typed service boundary.
 
 ```text
 Human request
-     │
-     ▼
-┌───────────────┐
-│      LLM      │  user-selected / provider-independent
-└───────┬───────┘
-        │
-        │ ExecutionGraph
-        ▼
+      │
+      ▼
+┌───────────────────┐
+│       LLM         │
+│ semantic reasoning│
+└─────────┬─────────┘
+          │
+          │ ExecutionGraph
+          ▼
 ┌───────────────────┐
 │  Plan Compiler    │
+│ semantic → runtime│
 └─────────┬─────────┘
           │
           │ RuntimePlan
           ▼
 ┌───────────────────┐
 │  Rust Scheduler   │
+│ deterministic     │
+│ execution         │
+└─────────┬─────────┘
+          │
+          │ typed calls
+          ▼
+┌───────────────────┐
+│    Call Plane     │
+│ gRPC service      │
+│ boundary          │
 └─────────┬─────────┘
           │
           ▼
-┌───────────────────┐
-│     Call Plane    │  transport, routing, capabilities
-└─────────┬─────────┘
-          ▼
-   Tools / Daemons
+┌────────────────────────────┐
+│ Tools / Daemons             │
+│ filesystem · printer · ...  │
+└────────────┬────────────────┘
+             │
+             │ result / status / failure
+             ▼
+        Runtime / Orchestrator
 ```
 
-The LLM is responsible for deciding **what should happen**. The runtime is responsible for deciding **how that work executes**.
+## Why Nano?
 
-## Current status
-
-Nano currently has a working vertical slice from human-readable requests through the Python orchestrator and plan compiler into a Rust scheduler.
-
-The runtime boundary now includes a first call-plane implementation. The Rust scheduler can route live tasks through `NANO_CALL_PLANE_ADDR`, while the call plane exposes semantic capabilities such as `filesystem.read`, `http.request`, and `web.search`.
-
-The current development interface is:
+Most agentic systems place tool execution directly inside an agent loop:
 
 ```text
-human-readable input
-        ↓
-LLM / deterministic fixture
-        ↓
-Pydantic ExecutionGraph
-        ↓
-Plan Compiler
-        ↓
-RuntimePlan
-        ↓
-Rust Scheduler
-        ↓
-human-readable scheduler trace
+LLM → tool → LLM → tool → LLM → ...
 ```
 
-The scheduler currently supports deterministic task state transitions, dependency handling, parallel execution, simulated failures, retries, failure propagation, and related test scenarios. Additional capabilities remain under active development and are represented by explicit future-behavior tests where appropriate.
-
-## LLM architecture
-
-Nano does **not** depend on a particular LLM provider.
-
-The orchestrator depends on an `LLMClient` interface whose job is to turn human-readable input into a validated `ExecutionGraph`.
-
-```python
-class LLMClient(Protocol):
-    def generate_execution_graph(
-        self,
-        prompt: str,
-    ) -> ExecutionGraph:
-        ...
-```
-
-This allows the model/provider to be selected independently from the runtime.
-
-Supported paths currently include:
-
-- deterministic JSON fixtures for reproducible tests
-- OpenAI-compatible APIs
-- user-defined Python adapters
-
-An OpenAI-compatible endpoint can be configured with:
-
-```bash
-export NANO_LLM_PROVIDER=openai-compatible
-export NANO_LLM_BASE_URL=https://example.com/v1
-export NANO_LLM_API_KEY=your-api-key
-export NANO_LLM_MODEL=your-model
-```
-
-A local OpenAI-compatible server can be used in the same way.
-
-Custom providers can implement `LLMClient` and be selected through configuration without modifying the compiler or scheduler.
-
-## Running Nano
-
-Install the orchestrator:
-
-```bash
-python3 -m pip install -e orchestrator
-```
-
-### Run the test suite
-
-```bash
-pytest -q -s tests
-```
-
-The test suite uses deterministic LLM fixtures so compiler and scheduler behavior does not depend on network access or model nondeterminism.
-
-### Run one scheduling scenario
-
-Available scenarios can be listed with:
-
-```bash
-python tests/run_case.py --list
-```
-
-Run an individual fixture:
-
-```bash
-python tests/run_case.py 04_retries/retry_once
-```
-
-This displays:
-
-1. the human-readable request
-2. the compiled runtime plan
-3. the Rust scheduler trace
-4. the scheduler exit code
-
-### Run arbitrary human input
-
-With an LLM provider configured:
-
-```bash
-python tests/run_case.py --input \
-    "Check the printer status and save the result."
-```
-
-This exercises the real planning boundary:
-
+Nano instead treats agentic reasoning and execution as separate systems:
 
 ```text
-your input
-    ↓
-configured LLM
-    ↓
+                 semantic layer
+                       │
+                       ▼
+              ┌────────────────┐
+              │ ExecutionGraph │
+              └───────┬────────┘
+                      │
+                strict IR boundary
+                      │
+                      ▼
+               ┌─────────────┐
+               │ RuntimePlan │
+               └──────┬──────┘
+                      │
+             deterministic layer
+                      │
+                      ▼
+               ┌─────────────┐
+               │  Scheduler  │
+               └──────┬──────┘
+                      │
+                 call boundary
+                      │
+                      ▼
+               ┌─────────────┐
+               │  Call Plane │
+               └──────┬──────┘
+                      │
+                      ▼
+                 real systems
+```
+
+This separation provides the foundation for:
+
+* **LLM-provider independence**
+* **strict intermediary representations**
+* **deterministic execution**
+* **typed tool boundaries**
+* **concurrent execution**
+* **structured failure propagation**
+* **observable execution**
+* **long-running work**
+* **runtime recovery**
+* **distributed tool execution**
+* **model-driven replanning only when semantic intervention is necessary**
+
+---
+
+# Architecture
+
+Nano is divided into several layers with deliberately narrow interfaces.
+
+## 1. Semantic layer
+
+The semantic layer is responsible for understanding what the user wants.
+
+```text
+Natural language
+       │
+       ▼
+      LLM
+       │
+       ▼
 ExecutionGraph
-    ↓
-compiler
-    ↓
-RuntimePlan
-    ↓
-Rust scheduler
-    ↓
-console trace
 ```
 
-## Execution model
+The LLM is responsible for semantic decisions such as:
 
-The semantic planning layer produces an `ExecutionGraph`.
+* interpreting the request
+* decomposing work
+* selecting operations
+* determining semantic dependencies
+* expressing conditionals
+* describing retries or recovery behavior
+* identifying data dependencies
+* requesting replanning
 
-The compiler translates that graph into a simpler runtime representation suitable for deterministic execution.
+The model is **not** responsible for:
 
-The Rust scheduler then manages task execution without requiring LLM reasoning for ordinary scheduling decisions.
+* thread/process scheduling
+* dependency bookkeeping
+* retry timers
+* transport management
+* tool-specific execution
+* failure propagation
+* maintaining runtime state
 
-Conceptually:
+The boundary is an explicit `ExecutionGraph`.
+
+---
+
+## 2. ExecutionGraph
+
+`ExecutionGraph` is Nano's semantic intermediate representation.
+
+It represents **what should happen**, rather than how the runtime should execute it.
+
+For example:
+
+```text
+Check printer
+     │
+     ▼
+Is printer available?
+     │
+     ├── yes ──► print file
+     │              │
+     │              ▼
+     │          save result
+     │
+     └── no ───► report failure
+```
+
+The graph is validated before it enters the deterministic runtime.
+
+This is one of Nano's central architectural boundaries:
+
+```text
+natural language
+      │
+      ▼
+ExecutionGraph
+```
+
+The runtime does not need to understand arbitrary natural-language reasoning once this boundary has been crossed.
+
+---
+
+## 3. Plan compiler
+
+The plan compiler converts the semantic graph into a runtime-oriented representation:
 
 ```text
 ExecutionGraph
@@ -177,446 +196,756 @@ ExecutionGraph
       │ compile
       ▼
  RuntimePlan
-      │
-      │ execute
-      ▼
- Rust Scheduler
-      │
-      ├── dependency resolution
-      ├── readiness
-      ├── parallel execution
-      ├── retries
-      ├── failure propagation
-      └── state transitions
 ```
 
-The scheduler should remain deterministic and operational. Agentic reasoning belongs above it.
+The compiler is the boundary between **semantic intent** and **executable runtime behavior**.
 
-## Testing horizon
+This prevents the scheduler from needing to understand the complete semantic representation produced by the LLM.
 
-The scheduling test corpus is organized around increasingly complex execution behavior:
+The scheduler receives a representation designed specifically for deterministic execution.
+
+---
+
+## 4. Rust scheduler
+
+The Rust scheduler owns deterministic runtime behavior.
+
+It is responsible for:
+
+* task state
+* dependency resolution
+* readiness
+* concurrent execution
+* task lifecycle transitions
+* retries
+* failure propagation
+* cancellation
+* runtime events
+* dispatching concrete calls
+
+Conceptually:
 
 ```text
-tests/
-└── fixtures/
-    └── scheduling/
-        ├── 01_basic/
-        ├── 02_dependencies/
-        ├── 03_failures/
-        ├── 04_retries/
-        ├── 05_recovery/
-        ├── 06_time/
-        ├── 07_control/
-        ├── 08_resources/
-        ├── 09_artifacts/
-        └── 10_agentic/
+RuntimePlan
+     │
+     ▼
+┌─────────────────────┐
+│       Scheduler     │
+├─────────────────────┤
+│ dependency tracking │
+│ readiness           │
+│ concurrency         │
+│ retries             │
+│ failure propagation │
+│ cancellation        │
+│ task state          │
+└──────────┬──────────┘
+           │
+           ▼
+       Call Plane
 ```
-
-Each scenario uses a pair of files:
-
-```text
-scenario.md
-scenario.json
-```
-
-The `.md` file contains the human-readable request.
-
-The `.json` file is a deterministic stand-in for the schema-constrained LLM response.
-
-This makes the compiler and scheduler testable independently of a live model while preserving the same `ExecutionGraph` boundary used by the real LLM path.
-
-Some scenarios are intentionally marked as future behavior. Those tests describe capabilities that are part of the intended runtime model but are not yet fully implemented.
-
-## Architecture boundaries
-
-Nano deliberately keeps several responsibilities separate.
-
-### LLM
-
-The LLM handles semantic reasoning:
-
-- interpreting human requests
-- decomposing work
-- selecting appropriate operations
-- determining semantic dependencies
-- producing an `ExecutionGraph`
-- replanning when execution produces information that changes the required work
-
-### Plan Compiler
-
-The compiler translates the rich semantic execution graph into a runtime-oriented representation.
-
-It is the boundary between:
-
-```text
-semantic plan
-```
-
-and:
-
-```text
-deterministic execution plan
-```
-
-### Rust Scheduler
-
-The scheduler handles deterministic runtime behavior:
-
-- task state
-- dependency resolution
-- readiness
-- execution
-- concurrency
-- retries
-- failure propagation
-- cancellation
-- runtime events
 
 The scheduler does not become an LLM agent.
 
-### Daemons
+Routine runtime decisions remain deterministic.
 
-Actual tools and resource integrations are intended to live behind daemonized services.
+---
 
-A daemon owns the details of its resource or tool rather than requiring the scheduler to understand those details.
+# The Call Plane
 
-Examples include:
+The call plane is the service boundary between Nano's deterministic runtime and concrete tool implementations.
 
-- 3D printers
-- filesystem operations
-- search services
-- external APIs
-- hardware resources
+Instead of embedding tool-specific logic into the scheduler:
 
-### Replanning
+```text
+Scheduler
+ ├── filesystem code
+ ├── printer code
+ ├── HTTP code
+ ├── search code
+ └── ...
+```
 
-Agentic replanning belongs at the orchestrator boundary.
+Nano uses a common invocation boundary:
 
-The intended flow is:
+```text
+                 Scheduler
+                     │
+                     ▼
+              ┌────────────┐
+              │ Call Plane │
+              └─────┬──────┘
+                    /|\
+                   / | \
+                  ▼  ▼  ▼
+             filesystem printer search
+                daemon   daemon service
+```
+
+The call plane uses typed service contracts defined through protobuf/gRPC.
+
+The scheduler therefore needs to understand only the execution contract:
+
+```text
+service
+operation
+input
+execution identity
+status
+result
+failure
+```
+
+rather than the implementation details of the target tool.
+
+This allows a filesystem service written in Python and a hardware daemon written in another language to participate in the same runtime.
+
+---
+
+# Tools and daemons
+
+Concrete I/O lives behind daemonized services.
+
+The architecture is intended to support resources such as:
+
+* filesystem operations
+* 3D printers
+* internet/search services
+* external APIs
+* hardware resources
+* local processes
+* remote services
+* future user-defined tools
+
+A daemon owns the implementation details of its resource.
+
+For example:
+
+```text
+Nano Scheduler
+      │
+      │ ExecuteCall
+      ▼
+ Call Plane
+      │
+      │ gRPC
+      ▼
+Printer Daemon
+      │
+      ▼
+Physical printer
+```
+
+Results travel back through the same typed boundary:
+
+```text
+Physical resource
+      │
+      ▼
+Daemon
+      │
+      │ result / status / failure
+      ▼
+Call Plane
+      │
+      ▼
+Scheduler
+```
+
+This makes concrete I/O part of the runtime's observable execution model rather than an opaque side effect of an agent loop.
+
+---
+
+# Failure propagation
+
+Nano treats failure as part of the execution model.
+
+A tool failure should not disappear inside an agent loop:
+
+```text
+tool returned an exception
+```
+
+Instead:
+
+```text
+Tool
+ │
+ │ failure
+ ▼
+Daemon
+ │
+ │ structured result
+ ▼
+Call Plane
+ │
+ │ execution status
+ ▼
+Scheduler
+ │
+ ├── mark task failed
+ ├── prevent invalid dependents
+ ├── retry if policy permits
+ └── propagate failure
+       │
+       ▼
+   Orchestrator
+```
+
+The runtime distinguishes between states such as:
+
+* success
+* retryable failure
+* terminal failure
+* dependency failure
+* cancellation
+* unavailable service
+* malformed call
+* execution-time error
+
+The eventual goal is for these events to become inputs to the higher-level orchestrator, allowing the LLM to replan when semantic intervention is actually required.
+
+---
+
+# Long-running execution
+
+Nano is designed around the possibility that a task may outlive an individual RPC request or process.
+
+The call-plane protocol therefore treats execution as a lifecycle rather than a single request/response exchange:
+
+```text
+dispatch
+   │
+   ▼
+running
+   │
+   ├── status updates
+   ├── heartbeat / keepalive
+   ├── result
+   ├── failure
+   └── cancellation
+```
+
+This is particularly important for:
+
+* physical device control
+* long-running computation
+* file transfers
+* remote services
+* hardware operations
+
+A lost transport connection should not necessarily mean that the underlying work ceased to exist.
+
+---
+
+# Event and runtime state
+
+Nano separates conversational state from execution state:
+
+```text
+LLM conversation
+       ≠
+runtime execution state
+```
+
+A conversation may disappear, a model may be replaced, or a process may restart.
+
+A runtime task should still have an explicit identity and lifecycle.
+
+The event-store layer is intended to provide the durable foundation for this separation.
+
+---
+
+# Replanning
+
+Agentic behavior belongs at the orchestrator boundary.
+
+The intended complete flow is:
 
 ```text
 Human request
+      │
+      ▼
+     LLM
+      │
+      ▼
+ExecutionGraph
+      │
+      ▼
+   Compiler
+      │
+      ▼
+ RuntimePlan
+      │
+      ▼
+ Scheduler
+      │
+      ▼
+ Call Plane
+      │
+      ▼
+    Tool
+      │
+      │ result / failure / discovered fact
+      ▼
+ Scheduler / Event Store
+      │
+      ▼
+ Orchestrator
+      │
+      ▼
+     LLM
+      │
+      │ replan
+      ▼
+ExecutionGraph
+```
+
+Not every event requires an LLM call.
+
+Routine execution remains deterministic. The model is reintroduced when execution produces information that changes what the system should do.
+
+---
+
+# Current status
+
+Nano is being developed incrementally. The repository intentionally contains both implemented infrastructure and planned architecture.
+
+### Implemented
+
+The current implementation includes:
+
+* Python orchestration layer
+* LLM abstraction
+* `ExecutionGraph` representation
+* runtime-plan compilation
+* Rust execution scheduler
+* dependency-aware execution
+* sequential execution
+* parallel execution
+* fan-out/fan-in
+* conditionals
+* retry behavior
+* structured task failures
+* failure propagation
+* protobuf/gRPC call-plane contracts
+* scheduler-to-call-plane integration
+* concrete I/O service/daemon architecture
+* execution status reporting
+* deterministic scheduler test corpus
+* end-to-end execution testing infrastructure
+* configurable LLM providers
+* local/OpenAI-compatible model support
+
+These components form the current vertical slice of the runtime.
+
+### In progress
+
+The following pieces are actively being developed:
+
+* richer real I/O tool implementations
+* broader end-to-end failure corpus
+* execution event persistence
+* stronger call lifecycle semantics
+* heartbeat/keepalive handling for long-running calls
+* cancellation propagation
+* artifact/data flow between tasks
+* richer runtime observability
+* orchestrator feedback from execution results
+* semantic replanning after runtime failures or discoveries
+
+### Planned
+
+The longer-term architecture includes:
+
+#### Durable execution
+
+Persist task and execution state so that runtime work can survive process failures.
+
+```text
+Scheduler
+    │
+    ├──────────────► Event Store
+    │
+    ▼
+Call Plane
+```
+
+This will eventually support recovery rather than requiring an entire execution graph to restart from scratch.
+
+#### Distributed scheduling
+
+Move from a single scheduler process toward schedulable execution across multiple runtime workers.
+
+```text
+                 Scheduler
+                 /   |   \
+                ▼    ▼    ▼
+             worker worker worker
+                │     │     │
+                ▼     ▼     ▼
+              calls calls calls
+```
+
+The scheduler should remain independent of where a particular task executes.
+
+#### Tool discovery
+
+Allow runtime services to advertise their capabilities rather than requiring every tool to be statically known.
+
+Potentially:
+
+```text
+service
+  ├── identity
+  ├── capabilities
+  ├── supported operations
+  ├── schemas
+  └── lifecycle information
+```
+
+This would allow the semantic layer to select tools based on declared capabilities while keeping actual invocation deterministic.
+
+#### Capability negotiation
+
+Extend tool contracts so the runtime can determine whether a particular service can satisfy an operation before dispatching it.
+
+This becomes particularly useful once tools may exist on different machines or have different hardware/software capabilities.
+
+#### Durable long-running calls
+
+Strengthen the call-plane lifecycle around:
+
+* persistent execution identity
+* heartbeats
+* keepalives
+* progress reporting
+* cancellation
+* reconnecting clients
+* daemon restarts
+* execution recovery
+
+The goal is to make a call a durable runtime object rather than merely an RPC request.
+
+#### Artifact and dataflow system
+
+Expand task outputs beyond simple status/result messages.
+
+Future execution graphs should be able to express flows such as:
+
+```text
+download file
+      │
+      ▼
+parse file
+      │
+      ▼
+transform data
+      │
+      ├───────────────┐
+      ▼               ▼
+generate document   upload result
+```
+
+This requires explicit representation of artifacts, references, schemas, and ownership/lifecycle semantics.
+
+#### Orchestrator-driven replanning
+
+Connect runtime events back to the semantic layer so that the LLM can react to meaningful execution outcomes.
+
+For example:
+
+```text
+planned operation
+      │
+      ▼
+execution
+      │
+      ▼
+unexpected result
+      │
+      ▼
+semantic intervention
+      │
+      ▼
+new ExecutionGraph
+```
+
+The intent is to avoid putting the LLM in the critical path for ordinary execution while still allowing it to react to genuinely novel situations.
+
+#### Resource-aware scheduling
+
+Eventually the scheduler should be able to reason about resource constraints such as:
+
+* CPU
+* memory
+* GPU
+* network
+* exclusive hardware
+* physical devices
+* service availability
+
+This would allow execution plans to express requirements independently of the particular machine that satisfies them.
+
+#### Distributed deployment
+
+Nano is intended to be deployable across heterogeneous machines and environments.
+
+The eventual deployment model may include:
+
+```text
+                  Orchestrator
+                       │
+                  Scheduler
+                       │
+              ┌────────┼────────┐
+              ▼        ▼        ▼
+           Worker    Worker    Worker
+              │        │        │
+           tools     tools     tools
+              │        │        │
+           hardware hardware  services
+```
+
+Kubernetes is a possible deployment substrate, but it is not intended to be a prerequisite for the runtime architecture itself.
+
+#### Runtime recovery
+
+The longer-term goal is recovery at multiple levels:
+
+```text
+tool failure
+     │
+     ▼
+retry / alternate tool
+     │
+     ▼
+task failure
+     │
+     ▼
+dependency recovery
+     │
+     ▼
+plan-level recovery
+     │
+     ▼
+LLM replanning
+```
+
+Each layer should handle failures at the lowest appropriate level before escalating to semantic reasoning.
+
+---
+
+# Testing
+
+Nano's testing strategy mirrors the runtime architecture.
+
+## Deterministic scheduler tests
+
+The scheduler corpus exercises:
+
+* sequential execution
+* dependency resolution
+* parallel execution
+* fan-out/fan-in
+* conditionals
+* retries
+* failure propagation
+* recovery
+* resource behavior
+* artifact flow
+* agentic execution patterns
+
+These tests use deterministic representations so scheduler correctness does not depend on model nondeterminism.
+
+## End-to-end corpus
+
+The higher-level corpus begins with natural-language input and follows execution through the runtime:
+
+```text
+human request
      ↓
 LLM
      ↓
 ExecutionGraph
      ↓
-Compiler
+compiler
      ↓
 RuntimePlan
      ↓
-Scheduler
+Rust Scheduler
      ↓
-execution event / failure / discovered fact
+Call Plane
      ↓
-Orchestrator
+Tool / Daemon
      ↓
-LLM replan
+result / failure
      ↓
-new ExecutionGraph
+runtime state
 ```
 
-This keeps the scheduler deterministic while allowing the overall system to remain agentic.
+The purpose is to test semantic preservation across the entire stack rather than testing each component in isolation.
 
-## Repository layout
+In particular, the corpus is being expanded to verify that failures originating in concrete I/O correctly propagate through:
+
+```text
+tool
+ ↓
+call plane
+ ↓
+scheduler
+ ↓
+execution graph
+ ↓
+orchestrator
+```
+
+when the architecture requires that propagation.
+
+---
+
+# Running Nano
+
+Install the Python orchestrator:
+
+```bash
+python3 -m pip install -e orchestrator
+```
+
+Run the test suite:
+
+```bash
+pytest -q -s tests
+```
+
+List deterministic execution scenarios:
+
+```bash
+python tests/run_case.py --list
+```
+
+Run a single scenario:
+
+```bash
+python tests/run_case.py <scenario>
+```
+
+With an LLM provider configured, arbitrary human input can be passed through the orchestration layer.
+
+---
+
+# LLM providers
+
+Nano is intentionally provider-independent.
+
+The model layer terminates at the `ExecutionGraph` contract:
+
+```text
+                 Nano
+                   │
+                   ▼
+              LLMClient
+             /    |    \
+            /     |     \
+           ▼      ▼      ▼
+        hosted  local   custom
+         model  model   adapter
+```
+
+Adding a new model should not require changes to:
+
+* the Rust scheduler
+* the plan compiler
+* the call plane
+* daemon implementations
+* runtime task semantics
+* event storage
+* resource integrations
+
+The adapter's responsibility ends when it produces a valid `ExecutionGraph`.
+
+---
+
+# Repository layout
 
 ```text
 nano/
 ├── orchestrator/
-│   └── src/
-│       └── nano_orchestrator/
-│           ├── compiler.py
-│           ├── llm.py
-│           ├── models.py
-│           └── ...
+│   └── ...
 │
 ├── scheduler/
 │   ├── Cargo.toml
-│   └── src/
-│       └── main.rs
+│   └── ...
+│
+├── call-plane/
+│   └── ...
 │
 ├── daemons/
+│   └── ...
+│
+├── event-store/
 │   └── ...
 │
 ├── proto/
 │   └── ...
 │
+├── deploy/
+│   └── ...
+│
+├── config/
+│   └── ...
+│
 ├── tests/
 │   ├── run_case.py
-│   ├── test_human_requests.py
-│   ├── test_compiler.py
-│   ├── test_scheduler_horizon.py
+│   ├── ...
 │   └── fixtures/
-│       ├── scheduling/
-│       └── executiongraph/
 │
 └── README.md
 ```
 
-## Design direction
+---
 
-Nano is being developed toward a distributed runtime in which:
+# Design direction
 
-- the LLM provides semantic intelligence
-- the compiler translates semantic intent into executable runtime IR
-- Rust provides deterministic scheduling
-- daemons own concrete tools and resources
-- communication uses typed service contracts
-- execution can be observed and persisted
-- long-running work can survive individual process or connection failures
-- Kubernetes can serve as a deployment substrate without becoming an architectural dependency
-
-## ExecutionGraph observation corpus
-
-The repository also contains a real-LLM planning corpus under:
+Nano is being developed toward a distributed execution runtime with a strict separation between semantic reasoning, deterministic runtime behavior, and concrete I/O.
 
 ```text
-tests/
-└── fixtures/
-    └── executiongraph/
-        ├── 01_basic/
-        ├── 02_dependencies/
-        ├── 03_parallelism/
-        ├── 04_fanout_fanin/
-        ├── 05_conditionals/
-        ├── 06_retries_and_recovery/
-        ├── 07_artifacts/
-        ├── 08_complex_requests/
-        ├── 09_agentic/
-        ├── 10_ambiguity/
-        └── 11_stress/
-```
-
-Unlike the deterministic scheduling fixtures, these cases intentionally do
-not contain expected `.json` graphs. The human-readable `.md` prompt is sent
-to the configured real LLM so that Nano's actual planning behavior can be
-observed.
-
-List the corpus:
-
-```bash
-python tests/run_case.py --list-executiongraph
-```
-
-Run one case:
-
-```bash
-python tests/run_case.py --executiongraph 02_dependencies/01_sequential_chain
-```
-
-Run a small smoke test:
-
-```bash
-python tests/run_case.py --all-executiongraph --limit 5
-```
-
-Run the complete corpus:
-
-```bash
-python tests/run_case.py --all-executiongraph
-```
-
-Each case records its observed artifacts under:
-
-```text
-tests/results/executiongraph/<case>/
-    input.md
-    execution_graph.json
-    runtime_plan.json
-    scheduler_trace.txt
-    result.json
-```
-
-These results are intentionally ignored by Git. The corpus is for observing
-model behavior first; it should not assume that a particular LLM will produce
-one exact graph for every natural-language request.
-
-The current vertical slice intentionally starts smaller: human input → plan → Rust scheduler → observable trace.
-
-The goal is to build the distributed runtime around that boundary without collapsing semantic reasoning and deterministic execution into the same component.
-
-## Plugging in different LLMs
-
-Nano is intentionally **LLM-provider agnostic**.
-
-The orchestrator does not depend on OpenAI, Anthropic, Google, or any particular model. The only contract between Nano and the model layer is:
-
-```python
-class LLMClient(Protocol):
-    def generate_execution_graph(
-        self,
-        prompt: str,
-    ) -> ExecutionGraph:
-        ...
-```
-
-The selected LLM's job is to turn human-readable input into a schema-valid `ExecutionGraph`. Everything after that is handled by Nano's compiler and runtime.
-
-### Hosted / corporate LLMs
-
-For a hosted model, there are two approaches.
-
-#### OpenAI-compatible APIs
-
-If the provider exposes an OpenAI-compatible chat-completions endpoint, configure Nano with:
-
-```bash
-export NANO_LLM_PROVIDER=openai-compatible
-export NANO_LLM_BASE_URL="https://provider.example/v1"
-export NANO_LLM_API_KEY="your-api-key"
-export NANO_LLM_MODEL="your-model"
-```
-
-Then:
-
-```bash
-python tests/run_case.py --input \
-    "Check the printer status and save the result."
-```
-
-Nano sends the request to the configured endpoint and validates the returned `ExecutionGraph` before compiling it.
-
-This interface is useful because the runtime does not need to know which company operates the endpoint.
-
-#### Native provider adapters
-
-Some providers expose APIs or SDKs whose interfaces differ from the OpenAI-compatible interface.
-
-For those providers, Nano can use a dedicated adapter implementing `LLMClient`.
-
-Conceptually:
-
-```text
-                    Nano
+┌──────────────────────────────────────────┐
+│              Semantic Layer              │
+│                                          │
+│                 LLM                      │
+│                  │                       │
+│            ExecutionGraph                │
+└────────────────────┬─────────────────────┘
                      │
-                     ▼
-                 LLMClient
-                /    |     \
-               /     |      \
-              ▼      ▼       ▼
-           OpenAI  Anthropic  Google
-           adapter  adapter   adapter
+              strict IR boundary
+                     │
+┌────────────────────▼─────────────────────┐
+│              Runtime Layer                │
+│                                           │
+│              RuntimePlan                  │
+│                    │                      │
+│              Rust Scheduler               │
+└────────────────────┬──────────────────────┘
+                     │
+                call boundary
+                     │
+┌────────────────────▼──────────────────────┐
+│               I/O Layer                   │
+│                                            │
+│                Call Plane                  │
+│                    │                       │
+│          ┌─────────┼─────────┐             │
+│          ▼         ▼         ▼             │
+│      filesystem printer   external APIs     │
+│       daemon    daemon       service        │
+└────────────────────────────────────────────┘
 ```
 
-Each adapter translates between the provider's native API and Nano's common `ExecutionGraph` contract.
+The project is particularly concerned with making these boundaries explicit.
 
-This keeps provider-specific authentication, request formatting, SDK usage, and response parsing outside the rest of Nano.
+The goal is not simply to build another agent loop.
 
-### Open-source and local LLMs
+The goal is to investigate whether agentic systems can be made more **predictable, observable, concurrent, and recoverable** by separating semantic interpretation from execution and forcing each layer to communicate through strict intermediate representations.
 
-Open-source models can be integrated using the same boundary.
-
-A common deployment pattern is:
-
-```text
-┌──────────────────────┐
-│   Nano Orchestrator  │
-└──────────┬───────────┘
-           │
-           │ OpenAI-compatible HTTP
-           ▼
-┌──────────────────────┐
-│ Model Server         │
-│                      │
-│ Ollama               │
-│ vLLM                 │
-│ llama.cpp server     │
-│ or another server    │
-└──────────┬───────────┘
-           │
-           ▼
-      Local / remote
-       open model
-```
-
-For example, if the model server exposes an OpenAI-compatible endpoint:
-
-```bash
-export NANO_LLM_PROVIDER=openai-compatible
-export NANO_LLM_BASE_URL="http://localhost:11434/v1"
-export NANO_LLM_API_KEY="local"
-export NANO_LLM_MODEL="your-model"
-```
-
-Nano then treats the local model exactly like any other compatible LLM endpoint.
-
-The model itself can live:
-
-- on the same machine as Nano
-- on another machine on the local network
-- on a dedicated GPU server
-- inside a container
-- inside a Kubernetes deployment
-
-Nano does not need to know where the model is running.
-
-### Writing a custom LLM adapter
-
-If a model or provider does not expose an interface Nano already supports, implement `LLMClient`.
-
-For example:
-
-```python
-from nano_orchestrator.models import ExecutionGraph
-
-
-class MyLLM:
-    def generate_execution_graph(
-        self,
-        prompt: str,
-    ) -> ExecutionGraph:
-        response = call_my_model(prompt)
-
-        return ExecutionGraph.model_validate(
-            response
-        )
-```
-
-Then configure Nano to load it:
-
-```bash
-export NANO_LLM_PROVIDER=custom
-export NANO_LLM_ADAPTER=my_adapter:MyLLM
-```
-
-The rest of Nano remains unchanged.
-
-### The important boundary
-
-Adding a new model should **not** require changes to:
-
-- the Rust scheduler
-- the plan compiler
-- daemon implementations
-- runtime task semantics
-- the event system
-- resource integrations
-
-The adapter only needs to turn:
-
-```text
-human-readable request
-        ↓
-     your LLM
-        ↓
-ExecutionGraph
-```
-
-Once Nano has the `ExecutionGraph`, the model has effectively handed control to the runtime:
-
-```text
-LLM
- │
- │ ExecutionGraph
- ▼
-Compiler
- │
- │ RuntimePlan
- ▼
-Rust Scheduler
- │
- ▼
-Tools / Daemons
-```
-
-This separation allows Nano to switch between large hosted models, smaller local models, and custom models without changing the execution runtime.
+Nano is currently a working testbed for these ideas, with the core planning, compilation, scheduling, call-plane, and execution foundations implemented and a larger distributed/recovery architecture under active development.

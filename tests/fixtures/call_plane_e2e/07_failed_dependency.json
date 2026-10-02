@@ -1,0 +1,1 @@
+{"version":1,"nodes":[{"id":"read-missing","service":"filesystem","operation":"read","arguments":{"path":"missing.txt"},"depends_on":[],"timeout_ms":30000,"retry_limit":0},{"id":"recovery-write","service":"filesystem","operation":"write","arguments":{"path":"recovered.txt","content":"recovery"},"depends_on":["read-missing"],"timeout_ms":30000,"retry_limit":0}]}

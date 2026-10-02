@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "write-file",
+      "service": "filesystem",
+      "operation": "write",
+      "arguments": {"path": "generated.txt", "content": "hello from the integration corpus"},
+      "depends_on": [],
+      "timeout_ms": 30000,
+      "retry_limit": 0
+    },
+    {
+      "id": "read-file",
+      "service": "filesystem",
+      "operation": "read",
+      "arguments": {"path": "generated.txt"},
+      "depends_on": ["write-file"],
+      "timeout_ms": 30000,
+      "retry_limit": 0
+    }
+  ]
+}
