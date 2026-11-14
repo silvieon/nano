@@ -12,6 +12,7 @@ is deliberately not fixed; the Python daemons are built on the durable SDK.
 | [`memory/`](memory/) | `nano_memory` | 50064 | categories, remember, remember_many, recall, get, forget |
 | [`network/`](network/) | `nano_network` | 50065 | interfaces, discover, identify, query |
 | [`printing/`](printing/) | `nano_printing` | 50066 | status, **print** (physical effect) |
+| [`browser/`](browser/) | `nano_browser` | 50067 | read, open, snapshot, screenshot, download, tabs, close (headless Chromium; read-only) |
 | [`pronsole/`](pronsole/) | `nano_pronsole` | 50070 | printers, status, temperature, position, send, print, pause, resume, abort |
 | [`../tools/echo-daemon`](../tools/echo-daemon) | Rust | 50051 | echo (reference implementation) |
 

@@ -80,7 +80,7 @@ def test_kustomization_covers_every_manifest():
 def test_all_tool_daemons_are_deployed():
     assert set(DAEMON_SETS) == {
         "nano-filesystem", "nano-web-search", "nano-document", "nano-codegen", "nano-pronsole",
-        "nano-memory", "nano-network", "nano-printing",
+        "nano-memory", "nano-network", "nano-printing", "nano-browser",
     }
 
 

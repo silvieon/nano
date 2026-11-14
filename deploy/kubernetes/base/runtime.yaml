@@ -45,6 +45,9 @@ data:
     [services.printing]
     statefulset = { name = "nano-printing", service = "nano-printing", namespace = "nano", replicas = 1, port = 50066 }
 
+    [services.browser]
+    statefulset = { name = "nano-browser", service = "nano-browser", namespace = "nano", replicas = 1, port = 50067 }
+
     [services.pronsole]
     statefulset = { name = "nano-pronsole", service = "nano-pronsole", namespace = "nano", replicas = 1, port = 50070 }
 ---

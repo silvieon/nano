@@ -11,6 +11,8 @@ images:
     newTag: "0.2.0"
   - name: nano/api
     newTag: "0.2.0"
+  - name: nano/browser
+    newTag: "0.2.0"
 
 labels:
   - pairs:
@@ -28,5 +30,6 @@ resources:
   - memory.yaml
   - network.yaml
   - printing.yaml
+  - browser.yaml
   - pronsole.yaml
   - network-policy.yaml

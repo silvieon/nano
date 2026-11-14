@@ -306,3 +306,40 @@ def test_identical_physical_step_is_not_repeated_in_a_turn():
     other = RuntimePlan(tasks=[RuntimeTask(id="p", service="printing", operation="print",
                                            arguments={"printer": URI, "content": "Page two"})])
     assert agent.physical_gate(other, CATALOG, mem.confirmed_uris(), mem, [], done).replan_note == ""
+
+
+BROWSER_CATALOG = ToolCatalog.from_dict({"services": {"browser": {"operations": {"screenshot": {
+    "input_schema": {"type": "object", "properties": {
+        "url": {"type": "string"},
+        "wait": {"type": "string", "enum": ["load", "domcontentloaded", "networkidle"]}}}}}}}})
+
+
+def test_clarify_about_optional_enum_is_sent_back():
+    ask = TurnDecision(action="clarify", message="Which wait?", options=["'load'", "networkidle"])
+    note = agent.optional_choice_note(ask, BROWSER_CATALOG)
+    assert note and "'wait'" in note and "optional" in note
+    real = TurnDecision(action="clarify", message="Which printer?", options=["Brother", "HP"])
+    assert agent.optional_choice_note(real, BROWSER_CATALOG) is None
+
+
+def test_reply_without_opening_a_named_url_is_sent_back():
+    assert "https://example.com" in agent.unread_url_note("read https://example.com please", [])
+    ran = [{"step": 1, "tasks": [{"task_id": "r", "state": "SUCCEEDED"}]}]
+    assert agent.unread_url_note("read https://example.com please", ran) is None
+    assert agent.unread_url_note("what is the weather", []) is None
+
+
+def test_decide_turn_adds_missing_depends_on_for_refs():
+    class LLM:
+        def decide(self, prompt):
+            return TurnDecision(action="run", graph={"version": 1, "nodes": [
+                {"id": "a", "service": "network", "operation": "discover", "arguments": {}},
+                {"id": "b", "service": "memory", "operation": "recall",
+                 "arguments": {"query": {"ref": "a", "field": "hosts"}}}]})
+
+        def generate_execution_graph(self, prompt):
+            raise AssertionError("unused")
+
+    decision, plan, attempts = agent.decide_turn("p", LLM(), None, 0)
+    assert attempts == 1
+    assert next(t for t in plan.tasks if t.id == "b").depends_on == ["a"]

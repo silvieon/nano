@@ -52,7 +52,7 @@ The stack has two halves that can run together or separately:
 | Group | What runs | Start it alone |
 |---|---|---|
 | `model` | the harnessed model: **nano-runtime** (scheduler, routing, event store) and **nano-api** (LLM planner, chat, HTTP/SSE API) | `./nanoctl up model -d` |
-| `tools` | the tool daemons: filesystem, web-search, document, codegen, memory, network, printing (pronsole with `--with-pronsole`) | `./nanoctl up tools -d` |
+| `tools` | the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser (pronsole with `--with-pronsole`) | `./nanoctl up tools -d` |
 
 Every command takes `--target local|docker|k8s`; the default is `local`
 (supervised child processes on this machine). For example,
@@ -108,7 +108,7 @@ nano-runtime  SubmitPlan returns immediately ("set and forget")
    ├─ call plane: service registry, durable-object routing, re-attach
    └─ event store: append-only log + plan/task snapshots (crash recovery)
         ↓ gRPC ToolService
-tool daemons (durable objects): filesystem · web-search · document · codegen · memory · network · printing · pronsole
+tool daemons (durable objects): filesystem · web-search · document · codegen · memory · network · printing · browser · pronsole
 ```
 
 What works today:
@@ -135,6 +135,8 @@ What works today:
   - network: discovery and identification of devices on allowed networks
     (IPP, PJL, HTTP, Moonraker, OctoPrint, SSH, UPnP) and read-only queries.
   - printing: IPP and raw/JetDirect.
+  - browser: headless Chromium (Playwright) with a persistent profile: renders JavaScript pages,
+    uses sites you signed in to (`nanoctl browser login`), screenshots, downloads. Read-only.
   - PronsoleD printer adapter.
 - **Chat that gets things done.** `POST /v1/chat` (and an OpenAI-compatible
   `/v1/chat/completions`) runs multi-step turns: memory first, then plan,
@@ -173,7 +175,7 @@ checked in under `proto/python` (regenerate with
 python -m venv .venv
 .venv/bin/python -m pip install -e proto/python -e daemons/sdk -e "orchestrator[api]" \
     -e "daemons/filesystem[sftp]" -e daemons/web-search -e daemons/document -e daemons/codegen \
-    -e daemons/pronsole -e daemons/memory -e daemons/network -e daemons/printing
+    -e daemons/pronsole -e daemons/memory -e daemons/network -e daemons/printing -e daemons/browser
 cargo build --release -p nano-runtime
 ```
 
@@ -238,7 +240,7 @@ By hand:
 docker build -f deploy/docker/runtime.Dockerfile -t nano/runtime:0.2.0 .
 docker build -f deploy/docker/daemons.Dockerfile -t nano/daemons:0.2.0 .
 docker build -f deploy/docker/api.Dockerfile     -t nano/api:0.2.0 .
-#    kind:      kind load docker-image nano/runtime:0.2.0 nano/daemons:0.2.0 nano/api:0.2.0
+#    kind:      kind load docker-image nano/runtime:0.2.0 nano/daemons:0.2.0 nano/api:0.2.0 nano/browser:0.2.0
 #    minikube:  minikube image load nano/api:0.2.0   (repeat per image)
 #    registry:  docker tag/push, then in deploy/kubernetes/base:
 #               kustomize edit set image nano/api=<registry>/nano/api:0.2.0   (same for runtime, daemons)
@@ -538,6 +540,7 @@ nano/
 │   ├── memory/                categorized long-term memory
 │   ├── network/               discovery, identification, queries
 │   ├── printing/              IPP + raw/JetDirect printing
+│   ├── browser/               headless Chromium (Playwright), persistent profile
 │   └── pronsole/              PronsoleD printer adapter
 ├── nanoctl, nanoctl.cmd       one entry point: setup / up / down / status / logs / chat
 ├── tools/

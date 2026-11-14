@@ -92,6 +92,11 @@ for the supervisor. Each rotates at 20 MB and keeps three old files
   discovery and network queries; the default is loopback plus this machine's
   private /24. `NANO_PRINT_ALLOWED` bounds printing. `NANO_FS_ROOTS` bounds
   the filesystem tools (default `./workspace`).
+- **Browser logins.** `nanoctl browser login <url>` opens the agent's
+  browser profile in a window on the agent PC. Sign in, close it, and the
+  browser tool can use that site. The profile holds live session cookies:
+  include `.nano-state/daemons/browser/profile` in backups, and protect it
+  like passwords.
 - **Fixed address.** Give the agent PC a DHCP reservation so the URL doesn't
   change.
 

@@ -7,6 +7,7 @@
     nanoctl logs [component] [-f]         show logs
     nanoctl chat ["message"]              chat with Nano through the HTTP API (REPL without a message)
     nanoctl check                         validate configuration
+    nanoctl browser login [url]           open the agent's browser profile in a window to sign in to sites
     nanoctl server setup|info             dedicated server: listen on the LAN with a token
     nanoctl server install|uninstall      start Nano at boot (systemd / Windows Task Scheduler)
     nanoctl server start|stop|status      control the installed service
@@ -15,7 +16,7 @@ Component groups:
 
     model   the harnessed model: nano-runtime (scheduler, routing, event store)
             + nano-api (LLM planner, chat, HTTP/SSE API)
-    tools   the tool daemons: filesystem, web-search, document, codegen, memory, network, printing
+    tools   the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser
             (+ pronsole with --with-pronsole)
     all     both (default)
 
@@ -72,6 +73,7 @@ PYTHONPATH = [
 "daemons/memory/src",
 "daemons/network/src",
 "daemons/printing/src",
+    "daemons/browser/src",
     "daemons/pronsole/src",
 ]
 
@@ -87,6 +89,7 @@ EDITABLE_PACKAGES = [
     "daemons/memory",
     "daemons/network",
     "daemons/printing",
+    "daemons/browser",
 ]
 
 # name, module, port. Ports match config/runtime.local.toml and compose.
@@ -98,6 +101,7 @@ TOOLS = [
     ("memory", "nano_memory", 50064),
     ("network", "nano_network", 50065),
     ("printing", "nano_printing", 50066),
+    ("browser", "nano_browser", 50067),
 ]
 PRONSOLE = ("pronsole", "nano_pronsole", 50070)
 RUNTIME_PORT = 50050
@@ -344,6 +348,9 @@ def cmd_setup(args: argparse.Namespace) -> int:
         editable += ["-e", pkg]
     if run([*pip, *editable, "pytest", "pytest-asyncio", "pyyaml", "ruff"]):
         die("pip install failed")
+    if not args.no_browser and run([str(py), "-m", "playwright", "install", "chromium"]):
+        say("warning: Chromium download failed; the browser tool reports itself unavailable until "
+            "`.venv/bin/python -m playwright install chromium` succeeds")
     if not args.no_rust:
         cargo = need("cargo")
         if run([cargo, "build", "--release", "-p", "nano-runtime", "--bin", "nano-runtime"]):
@@ -473,6 +480,7 @@ def build_children(group: str, args: argparse.Namespace) -> list[Child]:
         workspace = ROOT / "workspace"
         workspace.mkdir(exist_ok=True)
         env.setdefault("NANO_FS_ROOTS", f"workspace={workspace}")
+        env.setdefault("NANO_BROWSER_DOWNLOADS", str(workspace / "downloads"))  # visible to filesystem
         tools = TOOLS + ([PRONSOLE] if args.with_pronsole else [])
         for name, module, port in tools:
             e = dict(env)
@@ -734,7 +742,7 @@ def k8s_up(group: str, args: argparse.Namespace) -> int:
         die("on Kubernetes the stack is applied as a whole; use `nanoctl up --target k8s`")
     if not args.no_build:
         docker = need("docker")
-        for name in ("runtime", "daemons", "api"):
+        for name in ("runtime", "daemons", "api", "browser"):
             if run([docker, "build", "-f", f"deploy/docker/{name}.Dockerfile", "-t", f"nano/{name}:{VERSION}", "."]):
                 die(f"docker build nano/{name} failed")
         say("images built; make sure the cluster can pull them (push, or kind/minikube image load)")
@@ -1365,6 +1373,44 @@ def cmd_server_status(args: argparse.Namespace) -> int:
     return cmd_status(argparse.Namespace(target="local"))
 
 
+def browser_profile() -> Path:
+    env = base_env()
+    return Path(env.get("NANO_BROWSER_PROFILE") or STATE / "daemons" / "browser" / "profile")
+
+
+def cmd_browser_login(args: argparse.Namespace) -> int:
+    """Open the browser daemon's profile in a visible window so the user can sign in.
+
+    Logins (cookies) stay in the profile, so ``browser.read`` and ``download``
+    can use those sites afterwards. The daemon closes its own browser when idle,
+    which releases the profile; if it is busy, try again in a few minutes.
+    """
+    py = python_for_children()
+    profile = browser_profile()
+    profile.mkdir(parents=True, exist_ok=True)
+    script = (
+        "import sys\n"
+        "from playwright.sync_api import sync_playwright\n"
+        "with sync_playwright() as p:\n"
+        "    ctx = p.chromium.launch_persistent_context(sys.argv[1], headless=False, viewport=None)\n"
+        "    page = ctx.pages[0] if ctx.pages else ctx.new_page()\n"
+        "    page.goto(sys.argv[2])\n"
+        "    print('Sign in, then close the browser window to save.', flush=True)\n"
+        "    while ctx.pages:\n"
+        "        ctx.pages[0].wait_for_event('close', timeout=0)\n"
+        "    ctx.close()\n"
+    )
+    url = args.url if "://" in args.url else "https://" + args.url
+    say(f"opening {url} with the agent's browser profile ({profile})")
+    code = subprocess.run([py, "-c", script, str(profile), url], cwd=ROOT).returncode
+    if code:
+        say("could not open the profile. If the browser tool is using it, wait a few minutes "
+            "(it closes when idle) or stop the tools (`nanoctl down tools`), then retry.")
+    else:
+        say("saved. Nano's browser tool now uses these logins.")
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nanoctl", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1385,6 +1431,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("setup", help="create .venv, install packages, build the runtime")
     p.add_argument("--no-rust", action="store_true", help="skip building nano-runtime")
+    p.add_argument("--no-browser", action="store_true", help="skip downloading Chromium for the browser tool")
     p.set_defaults(func=cmd_setup)
 
     p = sub.add_parser("up", help="start the stack (or one group)")
@@ -1423,6 +1470,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check", help="validate configuration")
     p.add_argument("--config", default="config/runtime.local.toml")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("browser", help="the agent's browser profile")
+    bs = p.add_subparsers(dest="browser_cmd", required=True)
+    q = bs.add_parser("login", help="open the profile in a window to sign in to sites (needs a display)")
+    q.add_argument("url", nargs="?", default="about:blank")
+    q.set_defaults(func=cmd_browser_login)
 
     p = sub.add_parser("server", help="run Nano as a dedicated server (LAN access, start at boot)",
                        description="Run Nano as the dedicated server of an agent PC.")

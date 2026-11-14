@@ -515,6 +515,15 @@ async def run_chat(
             chosen_for[f"{intent.service}.{intent.operation}"] = chosen
 
     physical_done: set[str] = set()
+    nudged: set[str] = set()  # each correction is sent back to the planner at most once per turn
+
+    def nudge(kind: str, note: str | None, step_no: int) -> bool:
+        if note is None or kind in nudged:
+            return False
+        nudged.add(kind)
+        steps.append({"step": step_no, "rejected": True, "note": note})
+        return True
+
     for step_no in range(1, options.max_steps + 1):
         prompt = agent.build_turn_prompt(messages, memory, steps, cat, history_text, current, just_confirmed,
                                          use_devices)
@@ -530,6 +539,12 @@ async def run_chat(
                 yield ev
             yield done("error", error={"code": "PLANNING_FAILED", "message": str(e)})
             return
+
+        if decision.action == "clarify" and nudge(
+                "optional", agent.optional_choice_note(decision, cat), step_no):
+            continue
+        if decision.action == "reply" and nudge("url", agent.unread_url_note(current, steps), step_no):
+            continue
 
         if decision.action == "clarify":
             text = decision.message.strip() or "Could you tell me a bit more about what you want?"

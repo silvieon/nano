@@ -108,6 +108,19 @@ services:
       NANO_DAEMON_ADDR: 0.0.0.0:50066
     volumes: [printing-state:/var/lib/nano]
 
+  browser:
+    <<: *daemon
+    image: nano/browser:0.2.0
+    build: { context: ../.., dockerfile: deploy/docker/browser.Dockerfile }
+    command: ["-m", "nano_browser"]
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50067
+      NANO_BROWSER_PROFILE: /var/lib/nano/profile
+      NANO_BROWSER_DOWNLOADS: /data/workspace/downloads
+      NANO_BROWSER_ALLOW_PRIVATE: ${NANO_BROWSER_ALLOW_PRIVATE:-}
+    shm_size: 1gb   # Chromium needs more than Docker's 64 MB /dev/shm
+    volumes: [browser-state:/var/lib/nano, workspace:/data/workspace]
+
   pronsole:
     <<: *daemon
     command: ["-m", "nano_pronsole"]
@@ -128,3 +141,4 @@ volumes:
   memory-state: {}
   network-state: {}
   printing-state: {}
+  browser-state: {}

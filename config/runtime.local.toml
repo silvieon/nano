@@ -29,3 +29,7 @@ endpoints = ["http://127.0.0.1:50065"]
 
 [services.printing]
 endpoints = ["http://127.0.0.1:50066"]
+
+[services.browser]
+endpoints = ["http://127.0.0.1:50067"]
+max_concurrency = 8
