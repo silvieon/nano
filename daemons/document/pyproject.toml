@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nano-document-daemon"
+version = "0.2.0"
+description = "Nano document daemon: compose, render and extract documents"
+requires-python = ">=3.11"
+dependencies = ["nano-daemon-sdk", "markdown>=3.5"]
+
+[project.scripts]
+nano-document-daemon = "nano_document.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

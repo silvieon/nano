@@ -3,12 +3,13 @@ from __future__ import annotations
 import importlib
 import json
 import os
+from collections.abc import Iterator
 from typing import Protocol
 from urllib import request
 
 from dotenv import load_dotenv
 
-from .models import ExecutionGraph
+from .models import ExecutionGraph, TurnDecision
 
 load_dotenv()
 
@@ -18,6 +19,25 @@ class LLMClient(Protocol):
 
     def generate_execution_graph(self, prompt: str) -> ExecutionGraph:
         ...
+
+
+class ChatResponder(Protocol):
+    """Optional capability: free-text chat, used to write the reply in chat.
+
+    Clients without it still work in chat; Nano then answers with a
+    deterministic summary of the task results instead.
+    """
+
+    def chat(self, messages: list[dict[str, str]], *, stream: bool = False) -> str | Iterator[str]:
+        ...
+
+
+def _content_text(content: object) -> str:
+    if isinstance(content, list):
+        return "".join(
+            item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text"
+        )
+    return content if isinstance(content, str) else ""
 
 
 class JsonLLMClient:
@@ -42,6 +62,76 @@ class OpenAICompatibleLLM:
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
+
+    def _request(self, payload: dict) -> request.Request:
+        return request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+        )
+
+    def decide(self, prompt: str) -> TurnDecision:
+        """Next step of a chat turn: run a graph, ask a question, or reply."""
+        system = (
+            "You are the planning component of Nano, an assistant that gets work done by running tools. "
+            "Read the tool list, policy, memory, conversation and the results of steps already run, then "
+            "return only JSON matching the TurnDecision schema. "
+            'action "run": put an ExecutionGraph in graph; nodes call the listed services and operations '
+            "with exactly the listed argument names. depends_on orders nodes; a node that consumes another "
+            'node\'s output uses {"ref": "<node_id>", "field": "<path>"} and lists that node in depends_on. '
+            "Node IDs are unique; no cycles. "
+            'action "clarify": put one short question in message and the choices in options. '
+            'action "reply": put the answer for the user in message; graph is null. '
+            "Never claim a step succeeded unless its result says so."
+        )
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "turn_decision", "strict": False,
+                                "schema": TurnDecision.model_json_schema()},
+            },
+        }
+        with request.urlopen(self._request(payload), timeout=self.timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        content = _content_text(result["choices"][0]["message"]["content"])
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise ValueError("LLM returned invalid JSON for TurnDecision") from exc
+        return TurnDecision.model_validate(data)
+
+    def chat(self, messages: list[dict[str, str]], *, stream: bool = False) -> str | Iterator[str]:
+        """Plain chat completion; with ``stream`` yields text deltas."""
+        payload = {"model": self.model, "messages": messages, "stream": stream}
+        if not stream:
+            with request.urlopen(self._request(payload), timeout=self.timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            return _content_text(result["choices"][0]["message"]["content"])
+        return self._stream(payload)
+
+    def _stream(self, payload: dict) -> Iterator[str]:
+        with request.urlopen(self._request(payload), timeout=self.timeout) as response:
+            for raw in response:
+                line = raw.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    return
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                for choice in chunk.get("choices", []):
+                    text = _content_text((choice.get("delta") or {}).get("content"))
+                    if text:
+                        yield text
 
     def generate_execution_graph(self, prompt: str) -> ExecutionGraph:
         schema = ExecutionGraph.model_json_schema()

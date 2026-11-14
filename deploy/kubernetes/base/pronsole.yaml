@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: nano-pronsole
+  labels:
+    app.kubernetes.io/name: nano-pronsole
+spec:
+  # Headless: every pod gets a stable DNS name
+  # (nano-pronsole-<ordinal>.nano-pronsole.nano.svc.cluster.local), which is how
+  # the runtime addresses each durable-object shard directly.
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app.kubernetes.io/name: nano-pronsole
+  ports:
+    - name: grpc
+      port: 50070
+      targetPort: grpc
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nano-pronsole
+spec:
+  serviceName: nano-pronsole
+  replicas: 1
+  # Shards are independent; start/stop them in parallel.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nano-pronsole
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nano-pronsole
+        app.kubernetes.io/component: tool-daemon
+        nano.dev/daemon: "true"
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      # Physical resource: pin to the node wired to the printer. Label it:
+      #   kubectl label node <printer-host> nano.dev/printer-host=true
+      nodeSelector:
+        nano.dev/printer-host: "true"
+      tolerations:
+        - { key: nano.dev/printer-host, operator: Exists, effect: NoSchedule }
+      containers:
+        - name: daemon
+          image: nano/daemons
+          args: ["-m", "nano_pronsole"]
+          env:
+            - { name: NANO_DAEMON_ADDR, value: "0.0.0.0:50070" }
+            - { name: NANO_DAEMON_STATE_DIR, value: /var/lib/nano/state }
+            - { name: NANO_HEARTBEAT_INTERVAL, value: "5" }
+            - { name: PRONSOLED_SOCKET, value: /var/lib/pronsoled/pronsoled.sock }
+            - { name: NANO_PRONSOLE_POLL_S, value: "10" }
+          ports:
+            - { name: grpc, containerPort: 50070 }
+          readinessProbe:
+            grpc: { port: 50070 }
+            periodSeconds: 5
+          livenessProbe:
+            grpc: { port: 50070 }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: state, mountPath: /var/lib/nano }
+            - { name: tmp, mountPath: /tmp }
+            - { name: pronsoled, mountPath: /var/lib/pronsoled }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # PronsoleD owns the USB serial port on the printer host; the
+        # adapter talks to its Unix socket through this hostPath.
+        - name: pronsoled
+          hostPath: { path: /var/lib/pronsoled, type: Directory }
+  # Per-pod durable storage: the daemon journal (executions + events) and
+  # durable-object key/value storage live here and survive pod restarts.
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 1Gi }

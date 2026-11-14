@@ -1,0 +1,30 @@
+# Runtime config for docker compose: plain endpoint lists (no Kubernetes).
+[runtime]
+listen = "0.0.0.0:50050"
+state_dir = "/var/lib/nano"
+
+[services.filesystem]
+endpoints = ["http://filesystem:50060"]
+
+[services.web-search]
+endpoints = ["http://web-search:50061"]
+
+[services.document]
+endpoints = ["http://document:50062"]
+
+[services.codegen]
+endpoints = ["http://codegen:50063"]
+
+# PronsoleD runs on the printer host; forward its socket over TCP there
+# (socat) and point the adapter at it with NANO_PRONSOLE_ADDR.
+[services.pronsole]
+endpoints = ["http://pronsole:50070"]
+
+[services.memory]
+endpoints = ["http://memory:50064"]
+
+[services.network]
+endpoints = ["http://network:50065"]
+
+[services.printing]
+endpoints = ["http://printing:50066"]

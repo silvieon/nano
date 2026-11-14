@@ -1,0 +1,90 @@
+# nano-api: headless HTTP/JSON + SSE gateway for frontends.
+#
+# Stateless (all state lives in the runtime's event store), so it scales
+# horizontally and needs no PVC. It is the only component a frontend talks
+# to; the runtime and daemons stay cluster-internal.
+#
+# Secrets (optional, referenced by name):
+#   nano-api / token          bearer token required on /v1/* (strongly
+#                             recommended once exposed through an Ingress)
+#   nano-llm / base-url, model, api-key, provider   planner configuration
+apiVersion: v1
+kind: Service
+metadata:
+  name: nano-api
+  labels:
+    app.kubernetes.io/name: nano-api
+spec:
+  selector:
+    app.kubernetes.io/name: nano-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      appProtocol: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nano-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nano-api
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nano-api
+        app.kubernetes.io/component: api
+    spec:
+      terminationGracePeriodSeconds: 20
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: nano/api
+          env:
+            - { name: NANO_API_ADDR, value: "0.0.0.0:8080" }
+            # The Service is ClusterIP. Create the nano-api secret before exposing it (ingress.example.yaml).
+            - { name: NANO_API_ALLOW_INSECURE, value: "1" }
+            - { name: NANO_RUNTIME_ADDR, value: "nano-runtime:50050" }
+            # Origins allowed to call the API from a browser (comma-separated).
+            - { name: NANO_API_CORS_ORIGINS, value: "" }
+            - name: NANO_API_TOKEN
+              valueFrom: { secretKeyRef: { name: nano-api, key: token, optional: true } }
+            - name: NANO_LLM_PROVIDER
+              valueFrom: { secretKeyRef: { name: nano-llm, key: provider, optional: true } }
+            - name: NANO_LLM_BASE_URL
+              valueFrom: { secretKeyRef: { name: nano-llm, key: base-url, optional: true } }
+            - name: NANO_LLM_MODEL
+              valueFrom: { secretKeyRef: { name: nano-llm, key: model, optional: true } }
+            - name: NANO_LLM_API_KEY
+              valueFrom: { secretKeyRef: { name: nano-llm, key: api-key, optional: true } }
+          ports:
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,31 @@
+# nano-runtime with daemons started locally (see README "Run a local cluster").
+#   NANO_RUNTIME_CONFIG=config/runtime.local.toml cargo run -p nano-runtime
+[runtime]
+listen = "127.0.0.1:50050"
+state_dir = "./.nano-state/runtime"
+max_concurrency = 32
+
+[services.filesystem]
+endpoints = ["http://127.0.0.1:50060"]
+
+[services.web-search]
+endpoints = ["http://127.0.0.1:50061"]
+max_concurrency = 8
+
+[services.document]
+endpoints = ["http://127.0.0.1:50062"]
+
+[services.codegen]
+endpoints = ["http://127.0.0.1:50063"]
+
+[services.pronsole]
+endpoints = ["http://127.0.0.1:50070"]
+
+[services.memory]
+endpoints = ["http://127.0.0.1:50064"]
+
+[services.network]
+endpoints = ["http://127.0.0.1:50065"]
+
+[services.printing]
+endpoints = ["http://127.0.0.1:50066"]

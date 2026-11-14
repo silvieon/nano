@@ -1,10 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "nano-orchestrator"
-version = "0.1.0"
+version = "0.2.0"
+description = "Nano orchestrator: LLM planning, validation, compilation and runtime client"
 requires-python = ">=3.12"
 dependencies = [
+    "nano-proto",
     "grpcio>=1.60",
     "protobuf>=5.0",
     "pydantic>=2.0",
     "python-dotenv>=1.0",
 ]
+
+[project.optional-dependencies]
+# HTTP/JSON + SSE gateway for frontends (`nano-api`).
+api = ["fastapi>=0.110", "uvicorn>=0.29"]
+
+[project.scripts]
+nano = "nano_orchestrator.cli:main"
+nano-api = "nano_orchestrator.api:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+nano_orchestrator = ["web/*.html"]

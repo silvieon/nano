@@ -1,10 +1,21 @@
 [package]
 name = "nano-call-plane"
-version = "0.1.0"
-edition = "2021"
+description = "gRPC transport for Nano: service registry, durable-object routing, and the daemon executor."
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
-tonic = "0.12"
-prost = "0.13"
-tracing = "0.1"
+async-trait.workspace = true
+nano-proto.workspace = true
+nano-scheduler.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true

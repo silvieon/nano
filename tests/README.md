@@ -1,19 +1,25 @@
-# Nano scheduler testing horizon
-
-This directory contains **tests/ only**. Copy/merge it into the root of the Nano repository.
-
-The `.md` files are human-readable requests. The `.json` files are deterministic stand-ins for the LLM's schema-constrained ExecutionGraph response.
-
-Some scenarios are intentionally tagged `future_behavior` because the current Rust scheduler does not yet implement retries, timeouts, cancellation, conditional branches, or replanning. Those fixtures are test targets/specifications for the next scheduler layers rather than pretending those features already work.
+# Nano tests
 
 Run from the repository root:
 
-    pytest -q -s tests
+```bash
+cargo test --workspace                 # Rust: engine, routing, registry, event store
+pytest -q tests                        # everything below
+pytest -q tests -m "not distributed"   # skip multi-process cluster tests
+```
 
-For only the existing end-to-end vertical slice:
+| Path | What it covers |
+|---|---|
+| `test_api.py` | `nano-api` without a runtime: auth, CORS, probes, request validation, JSON views |
+| `test_compiler.py`, `test_planning.py`, `test_catalog.py` | graph validation, compilation, repair loop, tool-catalog checks |
+| `test_human_requests.py`, `test_scheduler_horizon.py` | deterministic fixtures through the Rust `nano-scheduler` CLI |
+| `daemons/` | each daemon and the SDK over real gRPC (in-process); mock HTTP servers and a fake PronsoleD |
+| `distributed/` | `nano-runtime` + daemons as separate processes: data flow, set-and-forget, event resume, durable-object routing, retries, daemon/runtime crash recovery, cancel, pause/resume, self-registration; `test_api_gateway.py` drives the HTTP API (planning, SSE resume, control, auth, runtime restart) |
+| `k8s/` | Kubernetes manifests vs. runtime registry, durable-object layout, API Deployment, probes, security, compose topology; `kubectl` dry-run when available |
+| `fixtures/scheduling/` | `.md` request + `.json` deterministic ExecutionGraph pairs |
+| `fixtures/executiongraph/` | real-LLM observation corpus (`run_case.py --all-executiongraph`) |
 
-    pytest -q -s tests/test_human_requests.py
-
-For the new horizon fixture validation:
-
-    pytest -q -s tests/test_scheduler_horizon.py
+Rust binaries are built once per test session (`support.py`). Scenarios that
+need scheduler semantics not built yet (any-of/optional dependencies,
+conditional fallback edges, replanning) are tracked as `xfail` in
+`test_scheduler_horizon.py`.

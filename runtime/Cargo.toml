@@ -1,0 +1,33 @@
+[package]
+name = "nano-runtime"
+description = "Nano runtime server: scheduler + call plane + event store behind RuntimeService."
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nano-runtime"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+nano-call-plane.workspace = true
+nano-event-store.workspace = true
+nano-proto.workspace = true
+nano-scheduler.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tonic.workspace = true
+tonic-health.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

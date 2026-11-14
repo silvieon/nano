@@ -1,0 +1,338 @@
+"""Nano memory daemon: durable, categorized long-term memory.
+
+Memory is organized into **categories** (devices, networks, people,
+preferences, places, procedures, facts, plus any custom category). Each
+entry has a stable ``key`` within its category, a ``title``, free-form
+structured ``data``, and ``tags``. Writes merge by default, so discovering a
+device again refreshes it without losing what the user told Nano about it
+(e.g. ``confirmed`` or a friendly name).
+
+The orchestrator queries memory at the start of every chat turn, before
+planning, so known devices, preferences and facts are used instead of being
+rediscovered or asked for again.
+
+Storage is one SQLite database in the daemon's state directory (run one
+replica; it is the system of record).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from nano_daemon import InvalidInput, NotFound, TaskContext, ToolDaemon
+
+S = "string"
+
+CATEGORIES: dict[str, str] = {
+    "devices": "Physical or network devices: printers, cameras, NAS, routers, sensors. "
+               "data: kind, name, manufacturer, model, protocols [{protocol, uri}], confirmed, last_seen.",
+    "networks": "Networks and subnets Nano knows about, and what they are for.",
+    "people": "People the user mentions: names, roles, contact preferences.",
+    "preferences": "How the user wants things done (default printer, formats, units, tone).",
+    "places": "Locations, rooms and what is in them.",
+    "procedures": "Multi-step procedures the user taught Nano or that worked before.",
+    "facts": "Other durable facts worth remembering.",
+}
+_CATEGORY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9._:/-]*")
+_STOP = {"the", "a", "an", "to", "on", "in", "of", "for", "and", "or", "my", "me", "this", "that", "it",
+         "is", "with", "from", "please", "can", "you", "i", "what", "do", "be", "at", "by"}
+
+
+def slug(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:64] or "entry"
+
+
+def terms(text: str) -> list[str]:
+    words = _WORD_RE.findall(text.lower())
+    out = [w for w in words if w not in _STOP]
+    # Light stemming so "printers" finds "printer".
+    return [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in out]
+
+
+class MemoryStore:
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            self._db.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS entries (
+                    category TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    tags TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    created REAL NOT NULL,
+                    updated REAL NOT NULL,
+                    PRIMARY KEY (category, key)
+                );
+                CREATE INDEX IF NOT EXISTS entries_updated ON entries(updated);
+                """
+            )
+
+    @staticmethod
+    def _row(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "category": r["category"],
+            "key": r["key"],
+            "title": r["title"],
+            "data": json.loads(r["data"]),
+            "tags": json.loads(r["tags"]),
+            "source": r["source"],
+            "created": r["created"],
+            "updated": r["updated"],
+        }
+
+    def get(self, category: str, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._db.execute("SELECT * FROM entries WHERE category=? AND key=?", (category, key)).fetchone()
+        return self._row(r) if r else None
+
+    def put(self, category: str, key: str, title: str | None, data: dict[str, Any], tags: list[str],
+            source: str, merge: bool) -> tuple[dict[str, Any], bool]:
+        now = time.time()
+        with self._lock:
+            r = self._db.execute("SELECT * FROM entries WHERE category=? AND key=?", (category, key)).fetchone()
+            created = r is None
+            if r is not None and merge:
+                old = self._row(r)
+                data = {**old["data"], **data}
+                tags = sorted(set(old["tags"]) | set(tags))
+                title = title or old["title"]
+                first = old["created"]
+            else:
+                first = now if r is None else r["created"]
+                tags = sorted(set(tags))
+            title = title or key
+            self._db.execute(
+                "INSERT OR REPLACE INTO entries (category, key, title, data, tags, source, created, updated) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (category, key, title, json.dumps(data, sort_keys=True, default=str), json.dumps(tags),
+                 source, first, now),
+            )
+            self._db.commit()
+        return self.get(category, key), created
+
+    def delete(self, category: str, key: str) -> bool:
+        with self._lock:
+            cur = self._db.execute("DELETE FROM entries WHERE category=? AND key=?", (category, key))
+            self._db.commit()
+        return cur.rowcount > 0
+
+    def all(self, category: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if category:
+                rows = self._db.execute("SELECT * FROM entries WHERE category=? ORDER BY updated DESC",
+                                        (category,)).fetchall()
+            else:
+                rows = self._db.execute("SELECT * FROM entries ORDER BY updated DESC").fetchall()
+        return [self._row(r) for r in rows]
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._db.execute("SELECT category, COUNT(*) AS n FROM entries GROUP BY category").fetchall()
+        return {r["category"]: r["n"] for r in rows}
+
+
+def _flatten(value: Any) -> str:
+    if isinstance(value, dict):
+        return " ".join(f"{k} {_flatten(v)}" for k, v in value.items())
+    if isinstance(value, list):
+        return " ".join(_flatten(v) for v in value)
+    return str(value)
+
+
+def _matches(entry: dict[str, Any], where: dict[str, Any]) -> bool:
+    for k, want in where.items():
+        have = entry["data"].get(k)
+        if isinstance(have, list):
+            if want not in have:
+                return False
+        elif have != want:
+            return False
+    return True
+
+
+def score(entry: dict[str, Any], query_terms: list[str]) -> float:
+    if not query_terms:
+        return 1.0
+    title = set(terms(entry["title"] + " " + entry["key"]))
+    tags = set(terms(" ".join(entry["tags"])))
+    body = set(terms(_flatten(entry["data"])))
+    s = 0.0
+    for t in query_terms:
+        if t in title:
+            s += 3
+        if t in tags:
+            s += 2
+        if t in body:
+            s += 1
+        elif any(t in b for b in body):  # substring (e.g. an IP inside a URI)
+            s += 0.5
+    return s
+
+
+def validate_category(category: str) -> str:
+    category = (category or "").strip().lower()
+    if not _CATEGORY_RE.match(category):
+        raise InvalidInput(f"invalid category {category!r}: use lowercase letters, digits, '-' or '_'")
+    return category
+
+
+def build_daemon(**daemon_kwargs: Any) -> ToolDaemon:
+    d = ToolDaemon("memory", version="0.2.0", **daemon_kwargs)
+    store: MemoryStore | None = None
+
+    def db() -> MemoryStore:
+        nonlocal store
+        if store is None:
+            store = MemoryStore(d.state_dir / "memory.sqlite3")
+        return store
+
+    entry_schema = {
+        "type": "object",
+        "properties": {
+            "key": {"type": S}, "title": {"type": S},
+            "tags": {"type": "array", "items": {"type": S}},
+        },
+        "description": "Other fields are stored as the entry's data.",
+    }
+
+    @d.operation(
+        "categories",
+        description="List memory categories, what each is for, and how many entries each holds.",
+        input_schema={"type": "object", "properties": {}},
+    )
+    async def categories(ctx: TaskContext, args: dict) -> dict:
+        counts = await asyncio.to_thread(db().counts)
+        cats = [{"category": c, "description": desc, "entries": counts.get(c, 0)} for c, desc in CATEGORIES.items()]
+        cats += [{"category": c, "description": "custom", "entries": n}
+                 for c, n in sorted(counts.items()) if c not in CATEGORIES]
+        return {"categories": cats}
+
+    @d.operation(
+        "remember",
+        description="Store or update one entry in a category (merges into an existing entry by default).",
+        input_schema={
+            "type": "object", "required": ["category"],
+            "properties": {
+                "category": {"type": S, "description": f"one of {sorted(CATEGORIES)} or a custom name"},
+                "key": {"type": S, "description": "stable id within the category; default: slug of title"},
+                "title": {"type": S},
+                "data": {"type": "object"},
+                "tags": {"type": "array", "items": {"type": S}},
+                "merge": {"type": "boolean", "description": "merge with existing data (default true)"},
+            },
+        },
+    )
+    async def remember(ctx: TaskContext, args: dict) -> dict:
+        category = validate_category(args["category"])
+        title = args.get("title")
+        key = args.get("key") or (slug(title) if title else None)
+        if not key:
+            raise InvalidInput("provide a key or a title")
+        entry, created = await asyncio.to_thread(
+            db().put, category, key, title, dict(args.get("data") or {}), list(args.get("tags") or []),
+            f"task:{ctx.task_id}", args.get("merge", True),
+        )
+        return {"entry": entry, "created": created}
+
+    @d.operation(
+        "remember_many",
+        description="Store or update several entries in one category, e.g. devices from network.identify. "
+                    "Each entry needs a key; title and tags are optional; other fields become data.",
+        input_schema={
+            "type": "object", "required": ["category", "entries"],
+            "properties": {"category": {"type": S}, "entries": {"type": "array", "items": entry_schema}},
+        },
+    )
+    async def remember_many(ctx: TaskContext, args: dict) -> dict:
+        category = validate_category(args["category"])
+        saved, created = [], 0
+        for raw in args.get("entries") or []:
+            if not isinstance(raw, dict):
+                raise InvalidInput("entries must be objects")
+            item = dict(raw)
+            key = item.pop("key", None) or (slug(item["title"]) if item.get("title") else None)
+            if not key:
+                raise InvalidInput("every entry needs a key or a title")
+            title = item.pop("title", None)
+            tags = list(item.pop("tags", []) or [])
+            data = item.pop("data", None) or {}
+            data.update(item)
+            entry, was_created = await asyncio.to_thread(
+                db().put, category, key, title, data, tags, f"task:{ctx.task_id}", True)
+            created += was_created
+            saved.append({"key": entry["key"], "title": entry["title"]})
+        return {"category": category, "saved": saved, "created": created, "updated": len(saved) - created}
+
+    @d.operation(
+        "recall",
+        description="Search memory. Filter by category, tags and exact data fields (where); "
+                    "rank by query words. Without a query, returns the most recently updated entries.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": S},
+                "category": {"type": S},
+                "tags": {"type": "array", "items": {"type": S}},
+                "where": {"type": "object", "description": "exact matches on data fields, e.g. {\"kind\": \"printer\"}"},
+                "limit": {"type": "integer"},
+            },
+        },
+    )
+    async def recall(ctx: TaskContext, args: dict) -> dict:
+        category = validate_category(args["category"]) if args.get("category") else None
+        entries = await asyncio.to_thread(db().all, category)
+        want_tags = set(args.get("tags") or [])
+        where = args.get("where") or {}
+        entries = [e for e in entries if want_tags <= set(e["tags"]) and _matches(e, where)]
+        q = terms(args.get("query") or "")
+        scored = [(score(e, q), e) for e in entries]
+        if q:
+            scored = [(s, e) for s, e in scored if s > 0]
+        scored.sort(key=lambda se: (-se[0], -se[1]["updated"]))
+        limit = max(1, min(int(args.get("limit") or 10), 200))
+        return {"entries": [dict(e, score=s) for s, e in scored[:limit]], "total": len(scored)}
+
+    @d.operation(
+        "get",
+        description="Fetch one entry by category and key.",
+        input_schema={"type": "object", "required": ["category", "key"],
+                      "properties": {"category": {"type": S}, "key": {"type": S}}},
+    )
+    async def get(ctx: TaskContext, args: dict) -> dict:
+        entry = await asyncio.to_thread(db().get, validate_category(args["category"]), args["key"])
+        if entry is None:
+            raise NotFound(f"no memory {args['category']}/{args['key']}")
+        return {"entry": entry}
+
+    @d.operation(
+        "forget",
+        description="Delete one entry.",
+        input_schema={"type": "object", "required": ["category", "key"],
+                      "properties": {"category": {"type": S}, "key": {"type": S}},
+                      "x-nano-effects": "destructive"},
+    )
+    async def forget(ctx: TaskContext, args: dict) -> dict:
+        deleted = await asyncio.to_thread(db().delete, validate_category(args["category"]), args["key"])
+        return {"deleted": deleted}
+
+    return d
+
+
+def main() -> None:
+    build_daemon().main()

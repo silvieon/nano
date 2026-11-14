@@ -1,0 +1,130 @@
+# Nano without Kubernetes, fully headless:
+#   docker compose -f deploy/docker/compose.yaml up -d --build
+#
+# Entry points on the host (loopback only by default):
+#   http://127.0.0.1:8080        nano-api: HTTP/JSON + SSE for frontends (/docs)
+#   127.0.0.1:50050              nano-runtime gRPC (the `nano` CLI)
+#
+# Configuration comes from the repository-root .env if present (LLM planner
+# settings, NANO_API_TOKEN, NANO_API_CORS_ORIGINS); see deploy/docker/README.md.
+name: nano
+
+x-daemon: &daemon
+  image: nano/daemons:0.2.0
+  build: { context: ../.., dockerfile: deploy/docker/daemons.Dockerfile }
+  restart: unless-stopped
+
+services:
+  runtime:
+    image: nano/runtime:0.2.0
+    build: { context: ../.., dockerfile: deploy/docker/runtime.Dockerfile }
+    restart: unless-stopped
+    environment:
+      NANO_RUNTIME_CONFIG: /etc/nano/runtime.toml
+    volumes:
+      - ./runtime.compose.toml:/etc/nano/runtime.toml:ro
+      - runtime-state:/var/lib/nano
+    ports: ["127.0.0.1:50050:50050"]
+
+  api:
+    image: nano/api:0.2.0
+    build: { context: ../.., dockerfile: deploy/docker/api.Dockerfile }
+    restart: unless-stopped
+    depends_on: [runtime]
+    env_file:
+      - path: ../../.env
+        required: false
+    # NANO_API_TOKEN and NANO_API_CORS_ORIGINS come from .env (not set here:
+    # `environment` would override the env_file values).
+    environment:
+      NANO_API_ADDR: 0.0.0.0:8080
+      NANO_RUNTIME_ADDR: runtime:50050
+      # 0.0.0.0 is inside the container; the port is published on NANO_API_BIND
+      # (loopback by default). `nanoctl up --target docker` refuses a LAN bind
+      # without NANO_API_TOKEN.
+      NANO_API_ALLOW_INSECURE: "1"
+    ports: ["${NANO_API_BIND:-127.0.0.1}:8080:8080"]
+
+  filesystem:
+    <<: *daemon
+    command: ["-m", "nano_fs"]
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50060
+      NANO_FS_ROOTS: workspace=/data/workspace
+      NANO_FS_ALLOW_PUSH: "false"
+      NANO_FS_ALLOW_PULL: "false"
+    volumes: [fs-state:/var/lib/nano, workspace:/data/workspace]
+
+  web-search:
+    <<: *daemon
+    command: ["-m", "nano_websearch"]
+    # NANO_SEARCH_PROVIDERS (default duckduckgo), NANO_BRAVE_API_KEY and
+    # NANO_SEARXNG_URL can be set in .env.
+    env_file:
+      - path: ../../.env
+        required: false
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50061
+    volumes: [web-state:/var/lib/nano]
+
+  document:
+    <<: *daemon
+    command: ["-m", "nano_document"]
+    environment: { NANO_DAEMON_ADDR: 0.0.0.0:50062 }
+    volumes: [doc-state:/var/lib/nano]
+
+  codegen:
+    <<: *daemon
+    command: ["-m", "nano_codegen"]
+    # Uses the planner's NANO_LLM_* settings from .env unless
+    # NANO_CODEGEN_BASE_URL / _MODEL / _API_KEY are set.
+    env_file:
+      - path: ../../.env
+        required: false
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50063
+      NANO_CODEGEN_ALLOW_RUN: "false"
+    volumes: [codegen-state:/var/lib/nano]
+
+  memory:
+    <<: *daemon
+    command: ["-m", "nano_memory"]
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50064
+    volumes: [memory-state:/var/lib/nano]
+
+  network:
+    <<: *daemon
+    command: ["-m", "nano_network"]
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50065
+      NANO_NET_ALLOWED: ${NANO_NET_ALLOWED:-auto}
+    volumes: [network-state:/var/lib/nano]
+
+  printing:
+    <<: *daemon
+    command: ["-m", "nano_printing"]
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50066
+    volumes: [printing-state:/var/lib/nano]
+
+  pronsole:
+    <<: *daemon
+    command: ["-m", "nano_pronsole"]
+    profiles: [printer]
+    environment:
+      NANO_DAEMON_ADDR: 0.0.0.0:50070
+      NANO_PRONSOLE_ADDR: tcp://host.docker.internal:7070
+    volumes: [pronsole-state:/var/lib/nano]
+
+volumes:
+  runtime-state: {}
+  fs-state: {}
+  workspace: {}
+  web-state: {}
+  doc-state: {}
+  codegen-state: {}
+  pronsole-state: {}
+  memory-state: {}
+  network-state: {}
+  printing-state: {}

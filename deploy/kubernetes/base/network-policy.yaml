@@ -1,0 +1,57 @@
+# Traffic model:
+#   frontend / ingress  ->  nano-api (HTTP :8080)
+#   nano-api, CLIs in the namespace  ->  nano-runtime (gRPC :50050)
+#   nano-runtime  ->  tool daemons (gRPC)
+#
+# Tool daemons accept gRPC only from the runtime. The runtime accepts gRPC
+# only from pods in the namespace (nano-api, `kubectl exec`/debug pods) and
+# never directly from an ingress controller in another namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nano-runtime-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nano-runtime
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - { protocol: TCP, port: 50050 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nano-daemons-ingress
+spec:
+  podSelector:
+    matchLabels:
+      nano.dev/daemon: "true"
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nano-runtime
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nano-codegen-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nano-codegen
+  policyTypes: [Egress]
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # Model endpoint over HTTPS (tighten to your LLM's CIDR in an overlay).
+    - ports:
+        - { protocol: TCP, port: 443 }

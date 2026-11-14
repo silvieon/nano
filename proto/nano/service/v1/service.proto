@@ -1,0 +1,180 @@
+syntax = "proto3";
+
+package nano.service.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+import "nano/common/v1/common.proto";
+
+// Contract every tool daemon implements, in any language.
+//
+// Durability contract ("durable object" semantics):
+//   * (task_id, attempt) identifies one execution. Calling ExecuteStream again
+//     with the same pair re-attaches to the existing execution instead of
+//     starting a second one; `after_sequence` skips already-seen events.
+//   * A transport disconnect never cancels work. Only Control(CANCEL) does.
+//   * Work for the same `object_key` is owned by exactly one daemon instance
+//     and, for exclusive operations, is serialized on that instance.
+service ToolService {
+  // Synchronous convenience RPC. Terminal status is represented in the response.
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+
+  // Preferred RPC for long-running work. Emits lifecycle/status events until
+  // the task reaches a terminal state.
+  rpc ExecuteStream(ExecuteRequest) returns (stream ExecutionEvent);
+
+  // Control an accepted/running task.
+  rpc Control(ControlRequest) returns (ControlResponse);
+
+  // Describe capabilities and contract of this tool daemon.
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
+}
+
+message ExecuteRequest {
+  string task_id = 1;
+  string service = 2;
+  string operation = 3;
+
+  // Planner/runtime supplied arguments.
+  google.protobuf.Struct arguments = 4;
+
+  // Artifact inputs are references, not embedded bytes.
+  repeated nano.common.v1.ArtifactRef input_artifacts = 5;
+
+  // Scheduler deadline in milliseconds. Zero means daemon default.
+  uint64 timeout_ms = 6;
+
+  // Scheduler attempt number, starting at 1.
+  uint32 attempt = 7;
+
+  // Optional request correlation identifier.
+  string request_id = 8;
+
+  // Durable-object key. All work for one key is routed to one daemon
+  // instance. Empty means the daemon's default object.
+  string object_key = 9;
+
+  // When re-attaching, only events with sequence > after_sequence are sent.
+  uint64 after_sequence = 10;
+}
+
+message ExecuteResponse {
+  string task_id = 1;
+  nano.common.v1.TaskStatus status = 2;
+  google.protobuf.Struct output = 3;
+  repeated nano.common.v1.ArtifactRef artifacts = 4;
+  nano.common.v1.ErrorStatus error = 5;
+}
+
+message ExecutionEvent {
+  string event_id = 1;
+  string task_id = 2;
+  uint64 sequence = 3;
+  google.protobuf.Timestamp timestamp = 4;
+
+  oneof payload {
+    StatusEvent status = 10;
+    ProgressEvent progress = 11;
+    HeartbeatEvent heartbeat = 12;
+    OutputEvent output = 13;
+    ErrorEvent error = 14;
+    ControlEvent control = 15;
+  }
+}
+
+message StatusEvent {
+  nano.common.v1.TaskState state = 1;
+  uint32 attempt = 2;
+  string phase = 3;
+  string message = 4;
+}
+
+message ProgressEvent {
+  double progress = 1;
+  string phase = 2;
+  string message = 3;
+}
+
+message HeartbeatEvent {
+  string phase = 1;
+  string message = 2;
+}
+
+message OutputEvent {
+  google.protobuf.Struct value = 1;
+  repeated nano.common.v1.ArtifactRef artifacts = 2;
+}
+
+message ErrorEvent {
+  nano.common.v1.ErrorStatus error = 1;
+}
+
+message ControlEvent {
+  string command_id = 1;
+  string command = 2;
+  bool accepted = 3;
+  string message = 4;
+}
+
+enum ControlCommand {
+  CONTROL_COMMAND_UNSPECIFIED = 0;
+  CONTROL_COMMAND_CANCEL = 1;
+  CONTROL_COMMAND_PAUSE = 2;
+  CONTROL_COMMAND_RESUME = 3;
+}
+
+message ControlRequest {
+  string task_id = 1;
+  string command_id = 2;
+  ControlCommand command = 3;
+  string reason = 4;
+}
+
+message ControlResponse {
+  string task_id = 1;
+  string command_id = 2;
+  bool accepted = 3;
+  nano.common.v1.TaskState state = 4;
+  string message = 5;
+}
+
+message DescribeRequest {}
+
+message DescribeResponse {
+  string service = 1;
+  string version = 2;
+  string instance_id = 3;
+
+  repeated OperationDescriptor operations = 4;
+
+  bool supports_streaming = 5;
+  bool supports_cancel = 6;
+  bool supports_pause = 7;
+  bool supports_resume = 8;
+  bool emits_heartbeats = 9;
+
+  // True when the daemon persists its task journal and object storage, so
+  // results survive daemon restarts.
+  bool durable = 10;
+}
+
+message OperationDescriptor {
+  string name = 1;
+  string description = 2;
+  string input_schema_json = 3;
+  string output_schema_json = 4;
+  bool long_running = 5;
+  bool produces_artifacts = 6;
+
+  // Name of the argument whose value is used as the durable-object key when
+  // the planner does not supply one explicitly (e.g. "printer").
+  string object_key_argument = 7;
+
+  // When true, executions for the same object key run one at a time.
+  bool exclusive = 8;
+
+  // When true, an execution interrupted by a daemon restart is resumed
+  // automatically from the journal instead of being failed as UNAVAILABLE.
+  bool resumable = 9;
+}

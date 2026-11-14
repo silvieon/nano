@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "check",
+      "service": "pronsole",
+      "operation": "temperature",
+      "arguments": {"printer": "default"}
+    },
+    {
+      "id": "print",
+      "service": "pronsole",
+      "operation": "print",
+      "arguments": {"printer": "default", "file": "/var/lib/pronsoled/jobs/cube.gcode"},
+      "depends_on": ["check"],
+      "timeout_ms": 86400000,
+      "retry_limit": 3
+    },
+    {
+      "id": "log",
+      "service": "filesystem",
+      "operation": "write",
+      "arguments": {"path": "prints/last.json", "content": {"ref": "print"}},
+      "depends_on": ["print"]
+    }
+  ]
+}

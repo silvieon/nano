@@ -1,0 +1,14 @@
+[package]
+name = "nano-echo-daemon"
+description = "Reference Rust implementation of Nano's ToolService contract."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nano-proto.workspace = true
+prost-types.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+uuid.workspace = true

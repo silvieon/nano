@@ -1,0 +1,138 @@
+# nano-runtime: scheduler + call plane + event store.
+#
+# One replica on purpose: the runtime is the single writer of its SQLite
+# event store (on the PVC). Plans survive pod restarts — in-flight plans are
+# resumed from the store and re-attach to work still running in daemons.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nano-runtime-config
+data:
+  runtime.toml: |
+    [runtime]
+    listen = "0.0.0.0:50050"
+    state_dir = "/var/lib/nano"
+    max_concurrency = 64
+    retry_backoff_base_ms = 200
+    retry_backoff_max_ms = 10000
+    cluster_domain = "cluster.local"
+    connect_grace_ms = 5000
+
+    # Every tool daemon is a StatefulSet: one durable-object shard per pod,
+    # addressed by its stable DNS name through the headless Service. The
+    # runtime routes each object_key to exactly one pod (rendezvous hashing).
+    # Keep `replicas` in sync with the StatefulSet (tests/k8s enforce this).
+    [services.filesystem]
+    statefulset = { name = "nano-filesystem", service = "nano-filesystem", namespace = "nano", replicas = 1, port = 50060 }
+
+    [services.web-search]
+    statefulset = { name = "nano-web-search", service = "nano-web-search", namespace = "nano", replicas = 2, port = 50061 }
+    max_concurrency = 16
+
+    [services.document]
+    statefulset = { name = "nano-document", service = "nano-document", namespace = "nano", replicas = 1, port = 50062 }
+
+    [services.codegen]
+    statefulset = { name = "nano-codegen", service = "nano-codegen", namespace = "nano", replicas = 1, port = 50063 }
+    max_concurrency = 4
+
+    [services.memory]
+    statefulset = { name = "nano-memory", service = "nano-memory", namespace = "nano", replicas = 1, port = 50064 }
+
+    [services.network]
+    statefulset = { name = "nano-network", service = "nano-network", namespace = "nano", replicas = 1, port = 50065 }
+
+    [services.printing]
+    statefulset = { name = "nano-printing", service = "nano-printing", namespace = "nano", replicas = 1, port = 50066 }
+
+    [services.pronsole]
+    statefulset = { name = "nano-pronsole", service = "nano-pronsole", namespace = "nano", replicas = 1, port = 50070 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nano-runtime
+  labels:
+    app.kubernetes.io/name: nano-runtime
+spec:
+  selector:
+    app.kubernetes.io/name: nano-runtime
+  ports:
+    - name: grpc
+      port: 50050
+      targetPort: grpc
+      appProtocol: grpc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nano-runtime-headless
+  labels:
+    app.kubernetes.io/name: nano-runtime
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: nano-runtime
+  ports:
+    - name: grpc
+      port: 50050
+      targetPort: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nano-runtime
+spec:
+  serviceName: nano-runtime-headless
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nano-runtime
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nano-runtime
+        app.kubernetes.io/component: runtime
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: runtime
+          image: nano/runtime
+          env:
+            - { name: NANO_RUNTIME_CONFIG, value: /etc/nano/runtime.toml }
+            - { name: RUST_LOG, value: info }
+          ports:
+            - { name: grpc, containerPort: 50050 }
+          readinessProbe:
+            grpc: { port: 50050 }
+            periodSeconds: 5
+          livenessProbe:
+            grpc: { port: 50050 }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "2", memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/nano, readOnly: true }
+            - { name: state, mountPath: /var/lib/nano }
+      volumes:
+        - name: config
+          configMap: { name: nano-runtime-config }
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 2Gi }
