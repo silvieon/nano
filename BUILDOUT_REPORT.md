@@ -499,20 +499,40 @@ reasons, like an ExecutionGraph that fails validation.
   two failed or refused calls every tool is offered again.
 - **Researcher**: decides whether facts are needed and what to search, then picks
   sentences from the pages by id. Notes are therefore always verbatim, with a source.
-- **Writer**: gets the notes as its only facts. Length is counted by code.
-- **Reviewer**: must give a verdict and a note for every statement. Numbers are compared
-  by code whatever it says. After two corrections, what the notes contradict is cut
-  out, and what they do not mention is named in the reply with the sources.
+- **Writer**: for text with facts, returns sentences that each name the notes they
+  restate; the schema has no way to write one without (see below).
+- **Reviewer**: for Graphviz diagrams only. It must give a verdict and a note for every
+  statement; numbers are compared by code whatever it says.
 
-This applies to documents and Graphviz diagrams, not to spreadsheets or charts.
+This applies to documents and diagrams, not to spreadsheets or charts.
 A role can have its own model (`NANO_LLM_WRITER_MODEL` and so on).
 `NANO_LLM_LAYERS=off` turns the roles off.
 
-- **Tested:** unit tests, and the whole path on the real runtime with a scripted model.
-- **Not measured:** whether it lowers the number of wrong claims with a real model, and
-  how much time it costs. The live comparison was started and stopped (the GPU was in use).
-- **Limits:** "supported" is a small model's judgement, except for numbers. A source can
-  be wrong. Circular reasoning is not noticed. Some sites, including Wikipedia,
+### Only from sources
+
+A prompt cannot keep a model from using its own knowledge, so `sourced.py` does not ask it to.
+Researched documents, and questions in chat that the router sorts as "about the world", go this way:
+
+1. Pages are fetched (or the one named in the message), and notes are sentences copied from them by id.
+2. The writer returns sentences with note ids. Code compares each with its notes: at least
+   60% of its words, all of its numbers, and the same negation. What fails is left out.
+3. Code, not the model, builds the document, its numbered sources and the LaTeX.
+
+If nothing is left, Nano says that it found no source, and a document is not written.
+
+- **Tested:** unit tests, and both paths on the real runtime with a scripted model that invents facts.
+- **Measured** with `mistral` on two one-page documents, checked by hand (a very small sample):
+
+  | | No roles | Free text and reviewer | Only cited sentences |
+  | --- | --- | --- | --- |
+  | Otters | 271 words, 16 s, no sources, 4-5 wrong or unsupported claims | 392 words, 71 s, 1 misquote that the reviewer approved | 398 words, 74 s, no deviation found |
+  | Sky and sunsets | 321 words, 12 s, no sources, no clear errors | 455 words, 70 s, the review failed | 223 words, 22 s |
+
+- **Limits:** it guarantees that a source has nearly these words, not that the source is right; makers'
+  own pages are used too. Comparing words misses a changed meaning made of the same words, and
+  "rarely more than four minutes" can become "up to five". Correct sentences in very different
+  words are left out, and a document can be shorter than asked for. Models that plan whole
+  graphs (`NANO_LLM_PLANNING=graph`) do not go this way. Some sites, including Wikipedia,
   refuse programs without a contact (`NANO_WEB_CONTACT`).
 
 ### Activity: what every layer did

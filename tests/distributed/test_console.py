@@ -245,15 +245,15 @@ def test_the_handoffs_of_a_researched_job(make_cluster, monkeypatch, tmp_path, p
         page.locator(".msg-foot a").click(timeout=60_000)
         for actor, contract, text in (
                 ("router", "Route", "make"), ("researcher", "Selection", "1 sentence kept"),
-                ("researcher", "Notes", "1 note from 1 page"), ("writer", "Draft", "otters.md, 6 words"),
-                ("page", "Revision", "NUMBER_NOT_IN_NOTES")):
+                ("researcher", "Notes", "1 note from 1 page"), ("writer", "CitedText", "3 sentences"),
+                ("page", "Cut", "NUMBER_NOT_IN_NOTES")):
             row = page.locator(".action", has=page.locator(f".who:text-is('{actor}')")).filter(
                 has=page.locator(f"code:text-is('{contract}')")).first
             pw.expect(row).to_contain_text(text)
-        review = page.locator(".action", has=page.locator("code:text-is('Review')")).first
-        review.locator("summary").first.click()
-        pw.expect(review).to_contain_text("Sea otters dive for eight minutes.")
-        pw.expect(review).to_contain_text("supported")
+        text = page.locator(".action", has=page.locator("code:text-is('CitedText')")).first
+        text.locator("summary").first.click()
+        pw.expect(text).to_contain_text("Sea otters can dive for eight minutes.")
+        pw.expect(text).to_contain_text("n1")
         notes = page.locator(".action", has=page.locator("code:text-is('Notes')"))
         notes.locator("summary").first.click()
         pw.expect(notes.locator("a")).to_have_attribute("href", f"{url}/otters")

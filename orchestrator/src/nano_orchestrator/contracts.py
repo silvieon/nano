@@ -10,7 +10,8 @@ something by its id instead of repeating it, so it cannot misquote it::
     job     -> researcher -> ResearchOrder  whether facts are needed, what to search
     page    -> researcher -> Selection      ids of sentences of that page
                              Notes          those sentences, verbatim, with their source
-    order   -> writer     -> text           the only free text; checked by code
+    notes   -> writer     -> CitedText      sentences that name their notes (sourced.py); code builds the document
+    order   -> writer     -> text           free text, for what needs no facts, and diagrams
     text    -> reviewer   -> Review         one verdict per statement, with the note it rests on
                              Revision       what the writer has to correct
 """
@@ -41,6 +42,10 @@ class HandoffCode(StrEnum):
     CONTRADICTED = "CONTRADICTED"
     NUMBER_NOT_IN_NOTES = "NUMBER_NOT_IN_NOTES"
     NOT_IN_NOTES = "NOT_IN_NOTES"
+    # Of a sentence and the notes it names.
+    UNLIKE_ITS_NOTES = "UNLIKE_ITS_NOTES"
+    NEGATION_DIFFERS = "NEGATION_DIFFERS"
+    REPEATED = "REPEATED"
     TOO_SHORT = "TOO_SHORT"
     TOO_LONG = "TOO_LONG"
     UNUSABLE = "UNUSABLE"
@@ -88,6 +93,36 @@ class Notes(Contract):
     notes: list[Note] = Field(default_factory=list)
 
 
+class CitedSentence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1)
+    notes: list[str] = Field(min_length=1, max_length=3)
+
+
+class CitedSection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    heading: str
+    sentences: list[CitedSentence]
+
+
+class CitedText(Contract):
+    """A document in which no sentence can stand without a source."""
+
+    title: str
+    sections: list[CitedSection]
+
+
+class CitedAnswer(Contract):
+    sentences: list[CitedSentence]
+
+
+class Cut(Contract):
+    """Sentences that code took out because their notes do not say them."""
+
+    removed: int
+    kept: int
+
+
 class WritingOrder(Contract):
     path: str
     contains: str
@@ -99,8 +134,7 @@ class WritingOrder(Contract):
 class Statement(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str
-    text: str  # as read
-    raw: str   # as it stands in the file
+    text: str
 
 
 Verdict = Literal["supported", "contradicted", "not_in_notes", "no_claim"]
@@ -162,7 +196,8 @@ def check_review(review: Review, statements: list[Statement], notes: Iterable[No
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _WORDS = {w: str(i) for i, w in enumerate(
     "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen".split(), 2)} | {
-    "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "hundred": "100"}
+    "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "hundred": "100",
+    "half": "0.5", "twice": "2", "double": "2"}
 _WORD_RE = re.compile(rf"\b({'|'.join(_WORDS)})\b", re.I)
 
 
@@ -187,6 +222,71 @@ def findings(review: Review, statements: list[Statement], notes: list[Note]) -> 
         elif j.verdict == "not_in_notes":
             out.append(Problem(code=HandoffCode.NOT_IN_NOTES, item=s.id, message=f"{s.text!r} is in none of the notes"))
     return out
+
+
+_COMMON = set("""a about all also an and any are as at be been both but by can could each for from had has have he her his how
+    if in into is it its itself just many may might more most much of on one only or other our out over own she so some such
+    than that the their them then there these they this those through to under up very was we were what when where which
+    while who will with would you your""".split())
+_NEGATION_RE = re.compile(r"\b(not|no|never|none|cannot|without|nor|neither|lack(s|ed|ing)?)\b|n['’]t\b", re.I)
+ALIKE = 0.6
+
+
+def _stems(text: str) -> set[str]:
+    return {re.sub(r"(ing|ies|ied|ed|es|ly|e|y|s)$", "", w) for w in re.findall(r"[^\W\d_]{2,}", text.lower()) if w not in _COMMON}
+
+
+def check_citations(text: CitedText | CitedAnswer, notes: list[Note]) -> list[Problem]:
+    known = {n.id for n in notes}
+    sentences = text.sentences if isinstance(text, CitedAnswer) else [s for x in text.sections for s in x.sentences]
+    return [Problem(code=HandoffCode.UNKNOWN_ID, item=i, message=f"{i!r} is not a note")
+            for i in sorted({i for s in sentences for i in s.notes} - known)]
+
+
+def relevant(sentence: CitedSentence, notes: dict[str, str]) -> CitedSentence:
+    """Without the notes that give other numbers: "five minutes" has no source in "eight minutes"."""
+    said = numbers(sentence.text)
+    fit = [i for i in dict.fromkeys(sentence.notes) if not said or not (has := numbers(notes[i])) or has & said]
+    return sentence.model_copy(update={"notes": fit or sentence.notes})
+
+
+def supported(sentence: CitedSentence, notes: dict[str, str]) -> Problem | None:
+    """What a sentence says that its notes do not. Words are compared, not meaning."""
+    source = " ".join(notes[i] for i in sentence.notes)
+    where, said = ", ".join(sentence.notes), _stems(sentence.text)
+    if odd := sorted(numbers(sentence.text) - numbers(source)):
+        return Problem(code=HandoffCode.NUMBER_NOT_IN_NOTES, item=where,
+                       message=f"{sentence.text!r} has a number that its note does not have: {', '.join(odd)}")
+    if not said or len(said & _stems(source)) / len(said) < ALIKE:
+        return Problem(code=HandoffCode.UNLIKE_ITS_NOTES, item=where, message=f"{sentence.text!r} is not what its note says")
+    negated = [bool(_NEGATION_RE.search(re.sub(r"\bnot (only|just|solely)\b", "", t, flags=re.I))) for t in (sentence.text, source)]
+    if negated[0] != negated[1]:
+        return Problem(code=HandoffCode.NEGATION_DIFFERS, item=where,
+                       message=f"{sentence.text!r} says no where its note says yes, or the other way round")
+    return None
+
+
+def only_supported(text: CitedText, notes: list[Note]) -> tuple[CitedText, list[Problem]]:
+    of, problems, seen, sections = {n.id: n.text for n in notes}, [], set(), []
+    for section in text.sections:
+        kept = []
+        for s in section.sentences:
+            s = relevant(s, of)
+            problem = supported(s, of)
+            if problem is None and s.text.strip().lower() in seen:
+                problem = Problem(code=HandoffCode.REPEATED, message=f"{s.text!r} is there twice")
+            if problem:
+                problems.append(problem)
+            else:
+                seen.add(s.text.strip().lower())
+                kept.append(s)
+        if kept:
+            sections.append(section.model_copy(update={"sentences": kept}))
+    return text.model_copy(update={"sections": sections}), problems
+
+
+def sentence_count(text: CitedText) -> int:
+    return sum(len(x.sentences) for x in text.sections)
 
 
 _COUNTS = {"a": 1, "one": 1, "single": 1, "two": 2, "three": 3, "four": 4, "five": 5}
@@ -216,7 +316,10 @@ def check_length(words: int, order: WritingOrder) -> list[Problem]:
 
 # -- splitting text --------------------------------------------------------------
 
-_SENTENCE_RE = re.compile(r"(?<=[.!?])[\"')\]]?\s+(?=[A-Z0-9\"'(\\])")
+_ABBREVIATIONS = ("Pt", "St", "Mt", "Ft", "Dr", "Mr", "Ms", "Mrs", "Prof", "vs", "cf", "ca", "approx", "No", "Fig", "Eq", "e.g", "i.e")
+_SENTENCE_RE = re.compile("".join(rf"(?<!\b{re.escape(a)}\.)" for a in _ABBREVIATIONS) + r"(?<!\b[A-Z]\.)"
+                          r"(?<=[.!?])[\"')\]]?\s+(?=[A-Z0-9\"'(\\])")
+_ENDS_RE = re.compile(r"[.!?][\"'”’)\]]*$")
 _COMMAND_RE = re.compile(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?")
 _TEX_SKIP_RE = re.compile(r"\s*(%|\\(begin|end|section|subsection|subsubsection|chapter|title|author|date|maketitle|"
                           r"documentclass|usepackage|tableofcontents|newpage|label|geometry|vspace|bibitem)\b)")
@@ -258,7 +361,7 @@ def statements(path: str, text: str) -> list[Statement]:
         for m in _EDGE_RE.finditer(text):
             a, b = (names.get(x.strip('"'), x.strip('"')) for x in (m[1], m[2]))
             label = _label(m[3])
-            found.append((f"{label} goes from {a} to {b}." if label else f"{a} leads to {b}.", m[0]))
+            found.append(f"{label} goes from {a} to {b}." if label else f"{a} leads to {b}.")
     elif ext in PROSE:
         for para in re.split(r"\n\s*\n|\n(?=\s*(?:\\item|[-*+]\s|\d+\.\s|#))", _body(text, ext)):
             lines = [ln for ln in para.splitlines() if ln.strip()
@@ -266,8 +369,8 @@ def statements(path: str, text: str) -> list[Statement]:
             for raw in _SENTENCE_RE.split("\n".join(lines)):
                 plain = _plain(raw, ext)
                 if len(plain.split()) >= 4:
-                    found.append((plain, raw.strip()))
-    return [Statement(id=f"s{i}", text=t, raw=r) for i, (t, r) in enumerate(found[:MAX_STATEMENTS], 1)]
+                    found.append(plain)
+    return [Statement(id=f"s{i}", text=t) for i, t in enumerate(found[:MAX_STATEMENTS], 1)]
 
 
 def word_count(path: str, text: str) -> int:
@@ -275,24 +378,14 @@ def word_count(path: str, text: str) -> int:
     return len(_plain(_body(text, ext), ext).split())
 
 
-def without(text: str, raw: str) -> str:
-    """``text`` minus one sentence, if it can be cut out cleanly."""
-    if text.count(raw) != 1 or raw.count("{") != raw.count("}") or raw.lstrip().startswith("\\") or "->" in raw:
-        return text
-    before, _, after = text.partition(raw)
-    before = before.rstrip(" ")
-    gap = " " if before[-1:] not in ("", "\n") and after[:1] not in ("", "\n") else ""
-    return before + gap + after.lstrip(" ")
-
-
 def sentences(page: str, limit: int = 9_000) -> dict[str, str]:
-    """The full sentences of a web page, numbered. Menus and captions are not sentences."""
+    """The full sentences of a web page, numbered. Menus, captions and halves are not sentences."""
     out, used = {}, 0
     seen: set[str] = set()
     for line in page.splitlines():
         for s in _SENTENCE_RE.split(re.sub(r"\[\s*\d+\s*\]", "", line)):
-            s = " ".join(s.split())
-            if not 40 <= len(s) <= 500 or s[-1] not in ".!?\"')" or s in seen:
+            s = re.sub(r"^[-*•#|\s]+", "", " ".join(s.split()))
+            if not 40 <= len(s) <= 500 or s[0].islower() or not _ENDS_RE.search(s) or s in seen:
                 continue
             if used + len(s) > limit:
                 return out
@@ -335,7 +428,7 @@ class TurnResult(Contract):
 
 Actor = Literal["orchestrator", "agent", "router", "researcher", "writer", "reviewer"]
 ContractName = Literal["Job", "JobResult", "TurnDecision", "RuntimePlan", "TurnResult", "Route", "ResearchOrder",
-                       "Selection", "Notes", "WritingOrder", "Draft", "Review", "Revision"]
+                       "Selection", "Notes", "CitedText", "CitedAnswer", "Cut", "WritingOrder", "Draft", "Review", "Revision"]
 
 
 class Refusal(BaseModel):

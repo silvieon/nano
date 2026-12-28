@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
@@ -20,6 +21,7 @@ class _Extractor(HTMLParser):
         self.title = ""
         self.links: list[dict[str, str]] = []
         self._skip = 0
+        self._pre = 0
         self._in_title = False
         self._href: str | None = None
         self._anchor: list[str] = []
@@ -31,6 +33,8 @@ class _Extractor(HTMLParser):
             self._in_title = True
         if tag in _BLOCK:
             self.parts.append("\n")
+        if tag == "pre":
+            self._pre += 1
         if tag.startswith("h") and len(tag) == 2 and tag[1].isdigit():
             self.parts.append("#" * int(tag[1]) + " ")
         if tag == "li":
@@ -48,6 +52,10 @@ class _Extractor(HTMLParser):
             self._in_title = False
         if tag in _BLOCK:
             self.parts.append("\n")
+        if tag == "pre" and self._pre:
+            self._pre -= 1
+        if tag in ("td", "th"):
+            self.parts.append(" | ")
         if tag == "a" and self._href:
             text = " ".join("".join(self._anchor).split())
             self.links.append({"url": self._href, "text": text})
@@ -59,7 +67,8 @@ class _Extractor(HTMLParser):
             return
         if self._skip:
             return
-        self.parts.append(data)
+        # A line break in the source is only a space, except in <pre>.
+        self.parts.append(data if self._pre else re.sub(r"\s+", " ", data))
         if self._href is not None:
             self._anchor.append(data)
 
@@ -70,8 +79,8 @@ def extract(html_text: str, base_url: str = "") -> dict:
     p.close()
     lines = []
     for line in "".join(p.parts).splitlines():
-        line = " ".join(line.split())
-        if line:
+        line = " ".join(line.split()).removesuffix(" |")
+        if line and line != "|":
             lines.append(line)
     seen = set()
     links = []

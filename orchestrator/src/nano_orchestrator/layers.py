@@ -24,7 +24,8 @@ from . import contracts as c
 from .catalog import ToolCatalog
 
 ROLES = ("router", "researcher", "writer", "reviewer")
-MAX_PAGES = 3
+MAX_PAGES = 4
+PART = 9_000  # characters of a page to choose from at a time
 MAX_REVISIONS = 2
 
 
@@ -77,7 +78,8 @@ def _object(**properties: Any) -> dict[str, Any]:
 # -- router ------------------------------------------------------------------------
 
 KINDS = {
-    "web": "look something up online: news, prices, weather, versions, facts",
+    "web": "any question about the world, even one you could answer yourself: facts, how something works, news, prices, "
+           "weather, versions; reading or summarizing a web page; research",
     "machine": "this computer: disk space, OS, installed programs, installing software, running a command",
     "files": "list, find, read, write, move or delete files in the workspace",
     "make": "produce a PDF, Word document, picture, chart, audio or video file",
@@ -85,7 +87,7 @@ KINDS = {
     "memory": "remember or recall something the user said",
     "device": "printers, 3D printers and other devices on the network",
     "website": "act on a website in the browser: open, click, fill in, log in",
-    "talk": "nothing to do: a greeting, thanks, or a question that needs no tool",
+    "talk": "nothing to do or find out: a greeting, thanks, small talk",
     "other": "anything else, or unclear",
 }
 TOOLS = {
@@ -162,16 +164,26 @@ def pages_to_read(results: list[list[dict[str, Any]]], limit: int) -> list[str]:
     return urls[:limit]
 
 
-def take_notes(llm: Client, job: str, url: str, page: str, first: int) -> list[c.Note]:
-    """Notes from one page: its own sentences, picked by id."""
-    lines = c.sentences(page)
+def take_notes(llm: Client, job: str, url: str, page: str, first: int, parts: int = 1) -> list[c.Note]:
+    """Notes from one page: its own sentences, picked by id, from each of its ``parts``."""
+    lines = c.sentences(page, PART * parts)
     if len(lines) < 3:
         return []
-    keep = {"type": "array", "items": {"enum": list(lines)}, "maxItems": 8}
-    listing = "\n".join(f"{i}: {s}" for i, s in lines.items())
-    picked = hand_off(llm, "researcher", c.Selection, SELECTOR, f"PAGE {url}\n{listing}\n\nJOB\n{job[:2000]}",
-                      _object(keep=keep), lambda s: c.check_selection(s, lines), max_tokens=120)
-    return [c.Note(id=f"n{first + i}", text=lines[p], source=url) for i, p in enumerate(dict.fromkeys(picked.keep))]
+    chunks: list[dict[str, str]] = [{}]
+    size = 0
+    for i, text in lines.items():
+        if size + len(text) > PART:
+            chunks.append({})
+            size = 0
+        chunks[-1][i] = text
+        size += len(text)
+    picked: list[str] = []
+    for chunk in chunks:
+        keep = {"type": "array", "items": {"enum": list(chunk)}, "maxItems": 8}
+        listing = "\n".join(f"{i}: {s}" for i, s in chunk.items())
+        picked += hand_off(llm, "researcher", c.Selection, SELECTOR, f"PAGE {url}\n{listing}\n\nJOB\n{job[:2000]}",
+                           _object(keep=keep), lambda s, chunk=chunk: c.check_selection(s, chunk), max_tokens=120).keep
+    return [c.Note(id=f"n{first + i}", text=lines[p], source=url) for i, p in enumerate(dict.fromkeys(picked))]
 
 
 # -- writer and reviewer ---------------------------------------------------------------
@@ -197,7 +209,9 @@ class Desk:
     job: str
     notes: c.Notes = field(default_factory=c.Notes)
     researched: bool = False   # facts were needed and looked up
+    looked_at: list[str] = field(default_factory=list)
     review: dict[str, Any] = field(default_factory=dict)
+    text: c.CitedText | None = None  # what the sources say; the same for every format and every new attempt
 
     @property
     def sources(self) -> list[str]:
@@ -214,6 +228,10 @@ class Desk:
             return text
         if self.review.get("error"):
             return text + " They could not be compared with the sources."
+        if n := self.review.get("removed"):
+            text += f" Left out {n} sentence{'s' * (n > 1)} that did not match the source given for {'them' if n > 1 else 'it'}."
+        if self.review.get("length_ok") is False:
+            text += " It is shorter than asked for: the sources had no more."
         if open_ := self.review.get("open"):
             text += f" Not found in those sources: {' '.join(open_[:5])}"
             text += f" (and {len(open_) - 5} more)" if len(open_) > 5 else ""
@@ -221,8 +239,10 @@ class Desk:
 
 
 def review(llm: Client, found: list[c.Statement], notes: list[c.Note]) -> c.Review:
-    judgement = _object(note={"enum": [*(n.id for n in notes), c.NO_NOTE]},
-                        verdict={"enum": ["supported", "contradicted", "not_in_notes", "no_claim"]})
+    # "supported" without a note, or a note without a verdict on it, cannot be expressed.
+    judgement = {"anyOf": [
+        _object(note={"enum": [n.id for n in notes]}, verdict={"enum": ["supported", "contradicted"]}),
+        _object(note={"enum": [c.NO_NOTE]}, verdict={"enum": ["not_in_notes", "no_claim"]})]}
     # Each statement is a required key, so none can be skipped.
     schema = _object(judgements=_object(**{s.id: judgement for s in found}))
     user = ("NOTES\n" + "\n".join(f"{n.id}: {n.text}" for n in notes)
@@ -236,6 +256,14 @@ def write(llm: Client, messages: list[dict[str, str]], path: str, clean: Callabl
     """The text of a file: written, checked by code, compared with the notes, corrected."""
     base, notes = list(messages), []
     ext = path.rpartition(".")[2].lower()
+    if desk is not None and desk.researched and ext in c.PROSE:
+        from . import sourced
+
+        if desk.text is None:
+            desk.text = sourced.compose(llm, desk)
+        text = sourced.render(desk.text, desk.notes.notes, path)
+        _record(llm, "writer", c.Draft(path=path, words=c.word_count(path, text), text=text))
+        return text
     order = c.WritingOrder(path=path, contains=messages[-1]["content"])
     if desk is not None and ext in c.REVIEWED:
         notes = desk.notes.notes
@@ -284,18 +312,6 @@ def write(llm: Client, messages: list[dict[str, str]], path: str, clean: Callabl
             + "\nCorrect or remove exactly these, keep the rest, and write the complete file. Only the file.")}]
 
     _, text, problems, found = best
-    if notes and found:
-        # The writer had its chances: what the notes contradict does not stay in.
-        raw, left = {s.id: s.raw for s in found}, []
-        for p in problems:
-            shorter = c.without(text, raw[p.item]) if p.code in SEVERE and p.item else text
-            if shorter == text:
-                left.append(p)
-            elif not problem(shorter):
-                text = shorter
-            else:
-                left.append(p)
-        problems = left
     if desk is not None and notes:
         said = {s.id: s.text for s in found}
         desk.review = {"statements": len(found), "open": [f'"{said[p.item]}"' for p in problems if p.item in said],

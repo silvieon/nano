@@ -1,4 +1,4 @@
-"""Scripted small model with roles (``NANO_LLM_ADAPTER``): researches, writes something wrong, is corrected.
+"""Scripted small model with roles (``NANO_LLM_ADAPTER``): researches, and writes sentences its source does not have.
 
 Every role answers through the same contracts as a real model (layers.py).
 """
@@ -34,15 +34,16 @@ class LayeredPlanner(StepPlanner):
                  schema: dict[str, Any] | None = None) -> str:
         asked = messages[-1]["content"]
         if role == "router":
-            return json.dumps({"kinds": ["make"]})
+            return json.dumps({"kinds": ["web" if "how long" in asked.lower() else "make"]})
         if role == "researcher" and "queries" in schema["properties"]:
             return json.dumps({"needed": True, "queries": ["otters"]})
         if role == "researcher":
             line = next(ln for ln in asked.splitlines() if "five minutes" in ln)
             return json.dumps({"keep": [line.partition(":")[0]]})
-        if role == "writer":
-            assert "n1: Sea otters" in asked or "NUMBER_NOT_IN_NOTES" in asked
-            return f"Sea otters dive for {'five' if 'NUMBER_NOT_IN_NOTES' in asked else 'eight'} minutes."
-        # The reviewer is wrong about the number. The code is not.
-        return json.dumps({"judgements": {s: {"note": "n1", "verdict": "supported"}
-                                          for s in schema["properties"]["judgements"]["properties"]}})
+        assert role == "writer" and "n1: Sea otters" in asked
+        true, wrong, made_up = ({"text": t, "notes": ["n1"]} for t in (
+            "Sea otters can dive for five minutes.", "Sea otters can dive for eight minutes.",
+            "Otters are related to a fishing cat."))
+        if "sections" not in schema["properties"]:
+            return json.dumps({"sentences": [true, wrong]})
+        return json.dumps({"title": "Otters", "sections": [{"heading": "Diving", "sentences": [true, wrong, made_up]}]})

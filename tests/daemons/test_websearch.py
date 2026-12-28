@@ -215,3 +215,9 @@ def test_sites_are_told_the_contact():
     assert Settings({}, {}).user_agent == "Mozilla/5.0 (compatible; nano-websearch/0.2)"
     assert "; nano@example.org)" in Settings({}, {"NANO_WEB_CONTACT": "nano@example.org"}).user_agent
     assert "\n" not in Settings({}, {"NANO_WEB_CONTACT": "a\nX-Evil: 1"}).user_agent
+
+
+def test_line_breaks_in_the_source_are_spaces_and_cells_stay_apart():
+    doc = extract("<p>a class with a\n <code>get()</code> or\nkeys()\nmethod.</p><table><tr><td>Limit</td><td>5 min</td></tr>"
+                  "</table><pre>one\n  two</pre>", "https://h/")
+    assert doc["text"].splitlines() == ["a class with a get() or keys() method.", "Limit | 5 min", "one", "two"]

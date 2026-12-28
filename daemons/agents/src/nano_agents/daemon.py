@@ -42,13 +42,13 @@ from google.protobuf import json_format
 
 from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 from nano_daemon import InvalidInput, Permanent, TaskContext, ToolDaemon, ToolError, Unavailable, kinds
-from nano_orchestrator import layers
+from nano_orchestrator import layers, sourced
 from nano_orchestrator.catalog import ToolCatalog
-from nano_orchestrator.chat import ChatOptions, describe_tasks, record_usage, run_chat, run_plan
-from nano_orchestrator.contracts import REVIEWED, Action, HandoffError, Job, JobResult, Notes, Refusal
+from nano_orchestrator.chat import ChatOptions, describe_tasks, record_usage, run_chat, run_plan, task_outputs
+from nano_orchestrator.contracts import PROSE, REVIEWED, Action, Job, JobResult, Refusal
 from nano_orchestrator.llm import LLMClient, load_llm_client
 from nano_orchestrator.models import RuntimePlan, RuntimeTask
-from nano_orchestrator.recipes import Done, next_step, recipe
+from nano_orchestrator.recipes import Done, Recipe, next_step, recipe
 from nano_orchestrator.steps import wanted
 from nano_orchestrator.trace import PHASE, Tracer, on_loop
 from nano_orchestrator.usage import Meter, metered, usage_plan
@@ -221,19 +221,25 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
         text, problem, hopeless = "", "", ""
         desk = None
         try:
-            if layers.wanted(client) and any(_is_written(f, content) for f in files):
-                desk = await research(goal, metered(client, meter), labels, ctx, trace)
+            if layers.wanted(client) and any(_source(f, content) in REVIEWED for f in files):
+                desk = await research(goal, helper := metered(client, meter), labels, ctx, trace)
+                if desk.notes.notes and any(_source(f, content) in PROSE for f in files):
+                    helper.trace = trace
+                    desk.text = await asyncio.to_thread(sourced.compose, helper, desk)
                 if rows := meter.rows():
                     await record_usage(stub(), usage_plan(rows, "agent", name))
                 client = copy.copy(client)
                 client.desk = desk
-            for round_no in range(1, MAX_ROUNDS + 1):
+                if desk.researched and (not desk.notes.notes or desk.text and not desk.text.sections):
+                    hopeless = problem = ("no source was found that says what is asked for, so nothing was written. Looked at: "
+                                          + (", ".join(desk.looked_at) or "no search result"))
+            for round_no in range(1, 0 if hopeless else MAX_ROUNDS + 1):
                 text, done, finished = "", {}, False
                 turn = run_chat(
                     messages, stub=stub(), llm=client, catalog=cached, event_json=_event_json,
                     options=ChatOptions(timeout_s=max(1.0, deadline - time.monotonic()), max_steps=st.max_steps,
                                         labels=labels, meter=meter, trace=trace,
-                                        situation=(lambda: situation(content, files, before, old, trail, labels)) if wanted(client) else None,
+                                        situation=(lambda: situation(content, files, before, old, trail, labels, desk)) if wanted(client) else None,
                                         instructions=ONE_STEP_INSTRUCTIONS if wanted(client) else INSTRUCTIONS),
                 )
                 async for ev in turn:
@@ -257,7 +263,7 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
                             hopeless = stop
                             break
                         # A small model does not notice that it is done, and breaks what it made.
-                        if (tool == "shell.run" and ev.data["succeeded"] and files and wanted(client)
+                        if (tool in ("shell.run", "filesystem.write") and ev.data["succeeded"] and files and wanted(client)
                                 and not await unmet()):
                             finished = True
                             break
@@ -324,45 +330,19 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
         return next((t.error.message for t in snapshot.tasks if t.HasField("error") and t.error.code == "DISK_FULL"), "")
 
     async def research(job: str, client: Any, labels: dict[str, str], ctx: TaskContext, trace: Tracer) -> layers.Desk:
-        """Notes for the writer, from the web. A job goes on without them if there are none to be had."""
-        desk = layers.Desk(job)
+        """Notes for the writer, from the web."""
         client.trace = trace
         cat = await catalog()
         if not (cat.operation("web-search", "search") and cat.operation("web-search", "fetch")):
-            return desk
-        try:
-            order = await asyncio.to_thread(layers.order_research, client, job)
-        except HandoffError:
-            return desk
-        if not order.needed:
-            return desk
-        desk.researched = True
-        queries = list(dict.fromkeys(q.strip() for q in order.queries if q.strip()))
-        ctx.progress(0.0, f"look up: {'; '.join(queries)}", "research")
+            return layers.Desk(job)
 
-        async def each(operation: str, argument: str, values: list[str], **more: Any) -> list[dict[str, Any]]:
-            if not values:
-                return []
-            plan = RuntimePlan(tasks=[RuntimeTask(id=f"r{i}", service="web-search", operation=operation, timeout_ms=30_000,
-                                                  arguments={argument: v, **more}) for i, v in enumerate(values)])
+        async def look(plan: RuntimePlan) -> list[dict[str, Any]]:
+            ctx.progress(0.0, describe_tasks(plan), "research")
             snapshot = await run_plan(stub(), plan, {**labels, "what": describe_tasks(plan)}, 45)
             trace.record(plan, actor="researcher", plan_id=snapshot.plan_id)
-            out = {t.task_id: json_format.MessageToDict(t.output) for t in snapshot.tasks if t.HasField("output")}
-            return [out.get(f"r{i}", {}) for i in range(len(values))]
+            return task_outputs(snapshot, plan)
 
-        found = await each("search", "query", queries)
-        urls = layers.pages_to_read([r.get("candidates") or [] for r in found], layers.MAX_PAGES * 2)
-        used = 0
-        for url, page in zip(urls, await each("fetch", "url", urls, max_chars=40_000), strict=True):
-            with contextlib.suppress(HandoffError):
-                notes = await asyncio.to_thread(layers.take_notes, client, job, url, str(page.get("text") or ""),
-                                                len(desk.notes.notes) + 1)
-                desk.notes = Notes(notes=[*desk.notes.notes, *notes])
-                used += bool(notes)
-            if used == layers.MAX_PAGES:
-                break
-        trace.record(desk.notes, actor="researcher")
-        return desk
+        return await sourced.gather(client, job, look)
 
     async def look_at(files: list[str], labels: dict[str, str]) -> dict[str, dict[str, Any]]:
         """Size, time and first bytes of each file in the workspace; {} for those that are not there."""
@@ -393,7 +373,7 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
         return [str(f["path"]).partition(":")[2] or str(f["path"]) for f in found]
 
     async def situation(job: str, files: list[str], before: dict[str, dict[str, Any]], old: set[str],
-                        trail: list[Done], labels: dict[str, str]) -> tuple[str, tuple[str, ...]]:
+                        trail: list[Done], labels: dict[str, str], desk: layers.Desk | None) -> tuple[str, tuple[str, ...]]:
         """Where the job stands, and the tools for the next step (() for any).
 
         Small models lose track of which files are there and which are still to be made.
@@ -405,7 +385,7 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
             now = await look_at(files, labels)
             missing = {f: p for f in files if (p := wrong(f, before[f], now[f]))}
             lines.append("Not done yet: " + "; ".join(missing.values()) if missing else "All files to produce are there.")
-            if how := next((r for f in missing if (r := recipe(f, job))), None):
+            if how := next((r for f in missing if (r := recipe(f, job) or text_file(f, desk))), None):
                 todo = next_step(how, trail, job)
                 lines.append(f"NEXT STEP: {todo}")
                 if len(trail) < FOLLOW_RECIPE:
@@ -456,10 +436,16 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
     return d
 
 
-def _is_written(file: str, job: str) -> bool:
-    """Whether the result is made from text or a diagram, whose facts can be looked up and reviewed."""
+def text_file(file: str, desk: layers.Desk | None) -> Recipe | None:
+    """A researched text only has to be written."""
+    ext = file.rpartition(".")[2].lower()
+    return Recipe((), "", file, "the whole text") if desk and desk.researched and ext in PROSE else None
+
+
+def _source(file: str, job: str) -> str:
+    """The kind of file ``file`` is made from. The facts in text and diagrams can be looked up and checked."""
     how = recipe(file, job)
-    return (how.source if how else file).rpartition(".")[2].lower() in REVIEWED
+    return (how.source if how else file).rpartition(".")[2].lower()
 
 
 def _general(command: str, names: dict[str, str]) -> str:

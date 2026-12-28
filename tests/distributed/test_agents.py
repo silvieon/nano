@@ -209,21 +209,38 @@ def test_facts_come_from_pages_and_are_checked(make_cluster, monkeypatch, tmp_pa
         events = chat(c, "please write a page about otters")
         runs = get(c, "/v1/activity")["runs"]
         seen = get(c, f"/v1/activity/{runs[0]['id']}")
-    assert (ws / "otters.md").read_text() == "Sea otters dive for five minutes.", (events, c.logs())
-    assert [d["content"] for k, d in events if k == "message"] == [f"Made and checked: otters.md. Facts from: {url}/otters."]
+    assert (ws / "otters.md").read_text() == (
+        f"# Otters\n\n## Diving\n\nSea otters can dive for five minutes. ([1]({url}/otters))\n\n## Sources\n\n1. <{url}/otters>\n"
+    ), (events, c.logs())
+    assert [d["content"] for k, d in events if k == "message"] == [
+        f"Made and checked: otters.md. Facts from: {url}/otters. Left out 2 sentences that did not match the source given for them."]
 
     # Every layer's typed output is on record, with what was refused and why.
-    assert [r["state"] for r in runs] == ["SUCCEEDED"] and seen["run"]["refused"] == 1
+    assert [r["state"] for r in runs] == ["SUCCEEDED"] and seen["run"]["refused"] == 2
     story = [(a["actor"], a["contract"], a["status"]) for a in seen["actions"]]
     assert story == [
         ("router", "Route", "accepted"), ("orchestrator", "TurnDecision", "accepted"), ("orchestrator", "RuntimePlan", "accepted"),
         ("agent", "Job", "accepted"), ("researcher", "ResearchOrder", "accepted"),
         ("researcher", "RuntimePlan", "accepted"), ("researcher", "RuntimePlan", "accepted"),
         ("researcher", "Selection", "accepted"), ("researcher", "Notes", "accepted"),
-        ("agent", "WritingOrder", "accepted"), ("writer", "Draft", "accepted"), ("reviewer", "Review", "accepted"),
-        ("agent", "Revision", "refused"), ("writer", "Draft", "accepted"), ("reviewer", "Review", "accepted"),
-        ("agent", "TurnDecision", "accepted"), ("agent", "RuntimePlan", "accepted"), ("agent", "TurnDecision", "accepted"),
+        ("writer", "CitedText", "accepted"), ("agent", "Cut", "refused"),
+        ("writer", "CitedText", "accepted"), ("agent", "Cut", "refused"), ("writer", "Draft", "accepted"),
+        ("agent", "TurnDecision", "accepted"), ("agent", "RuntimePlan", "accepted"),
         ("agent", "JobResult", "accepted"), ("orchestrator", "TurnResult", "accepted")], story
     started = [a for a in seen["actions"] if a["contract"] == "RuntimePlan"]
     assert all(seen["plans"][a["plan_id"]]["state"] == "SUCCEEDED" for a in started)
     assert [d["contract"] for k, d in events if k == "action"][:3] == ["Route", "TurnDecision", "RuntimePlan"]
+
+
+def test_a_question_is_answered_from_a_page_or_not_at_all(make_cluster, monkeypatch, tmp_path):
+    with researched_stack(make_cluster, monkeypatch, tmp_path) as (c, _ws, url):
+        events = chat(c, "How long can sea otters dive?")
+        run = get(c, "/v1/activity")["runs"][0]["id"]
+        story = [(a["actor"], a["contract"]) for a in get(c, f"/v1/activity/{run}")["actions"]]
+    assert [d["content"] for k, d in events if k == "message"] == [
+        f"Sea otters can dive for five minutes. ([1]({url}/otters))"], (events, c.logs())
+    assert [t["operation"] for k, d in events if k == "plan" for t in d["tasks"]] == ["search", "fetch"]
+    assert story == [
+        ("router", "Route"), ("researcher", "ResearchOrder"), ("researcher", "RuntimePlan"), ("researcher", "RuntimePlan"),
+        ("researcher", "Selection"), ("researcher", "Notes"), ("writer", "CitedAnswer"), ("orchestrator", "Cut"),
+        ("orchestrator", "TurnResult")]

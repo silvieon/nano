@@ -72,11 +72,16 @@ _NAMED_RE = re.compile(r"(?:\b(?:as|to|into|called|named)|,)\s+(?:a file (?:call
                        r"([\w][\w./\\-]*\.([A-Za-z0-9]{2,5}))\b", re.I)
 
 
+TEXT = {"md", "txt", "html"}
+_RESEARCH_RE = re.compile(r"\b(research|summar(y|i[sz]e)|look up|find out|report|overview|sources?|compare|article|about)\b", re.I)
+
+
 def files_to_make(message: str) -> list[str]:
-    """Files the user wants made that take a program to make: "... saved as otters.pdf"."""
+    """Files the user wants made that take a program or research to make: "... saved as otters.pdf"."""
     if not _MAKE_RE.search(message):
         return []
-    return list(dict.fromkeys(name for name, ext in _NAMED_RE.findall(message) if ext.lower() in BY_EXTENSION))
+    wanted = BY_EXTENSION.keys() | (TEXT if _RESEARCH_RE.search(message) else set())
+    return list(dict.fromkeys(name for name, ext in _NAMED_RE.findall(message) if ext.lower() in wanted))
 
 
 @dataclass(frozen=True)

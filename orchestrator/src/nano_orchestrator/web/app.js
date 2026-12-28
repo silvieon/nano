@@ -257,6 +257,7 @@ function mark(state) {
   if (["FAILED", "TIMED_OUT"].includes(s)) return ["✕", "bad", "failed"];
   if (s === "CANCELLED") return ["■", "bad", "stopped"];
   if (s === "REFUSED") return ["✕", "bad", "refused"];
+  if (s === "REMOVED") return ["✕", "bad", "removed"];
   if (s === "SENT_BACK") return ["↩", "bad", "sent back"];
   if (s === "CUT_OFF") return ["–", "", "cut off"];
   if (["SKIPPED", "MISSED"].includes(s)) return ["–", "", s.toLowerCase()];
@@ -524,6 +525,9 @@ const SUMMARY = {
   ResearchOrder: (p) => p.needed ? "look up " + p.queries.map((q) => `“${q}”`).join(", ") : "no facts needed",
   Selection: (p) => plural(p.keep.length, "sentence") + " kept" + (p.keep.length ? ": " + p.keep.join(", ") : ""),
   Notes: (p) => `${plural(p.notes.length, "note")} from ${plural(new Set(p.notes.map((n) => n.source)).size, "page")}`,
+  CitedText: (p) => `${p.title}: ${plural(p.sections.flatMap((s) => s.sentences).length, "sentence")}, each with its notes`,
+  CitedAnswer: (p) => `${plural(p.sentences.length, "sentence")}, each with its notes`,
+  Cut: (p) => `${plural(p.removed, "sentence")} removed, ${number(p.kept)} kept`,
   WritingOrder: (p) => `${p.path}, ${plural(p.notes.length, "note")}` + (p.words_min ? `, ${p.words_min} to ${p.words_max} words` : ""),
   Draft: (p) => `${p.path}, ${plural(p.words, "word")}`,
   Review: (p) => {
@@ -544,6 +548,7 @@ const json = (v) => h("pre", null, h("code", null, JSON.stringify(v, null, 2)));
 const table = (head, rows) => h("div.table-wrap", null, h("table", null, h("thead", null, h("tr", null, head.map((x) => h("th", null, x)))),
   h("tbody", null, rows.map((r) => h("tr", null, r.map((x) => h("td", null, x)))))));
 const linkTo = (url) => /^https?:\/\//.test(url) ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, url) : url;
+const citedTable = (sentences) => table(["Sentence", "Notes"], sentences.map((s) => [s.text, s.notes.join(", ")]));
 const DETAIL = {
   RuntimePlan: (p, { plan }) => (p.tasks || []).map((t) => {
     const now = plan && plan.tasks.find((x) => x.task_id === t.id);
@@ -553,6 +558,8 @@ const DETAIL = {
       now && now.output ? [h("div.muted.small", null, "Result"), json(now.output)] : null);
   }),
   Notes: (p) => p.notes.length ? table(["Note", "Text from the page", "Source"], p.notes.map((n) => [n.id, n.text, linkTo(n.source)])) : null,
+  CitedText: (p) => p.sections.map((s) => [h("h3", null, s.heading), citedTable(s.sentences)]),
+  CitedAnswer: (p) => citedTable(p.sentences),
   Draft: (p) => h("pre", null, h("code", null, p.text)),
   Review: (p, { said }) => table(["Statement", "Verdict", "Note"], Object.entries(p.judgements).map(([id, j]) =>
     [(said || {})[id] || id, j.verdict.replaceAll("_", " "), j.note])),
@@ -560,7 +567,7 @@ const DETAIL = {
 function actionEl({ a, plan, said, start }) {
   let detail = null;
   try { detail = DETAIL[a.contract] && DETAIL[a.contract](a.payload, { plan, said }); } catch { /* the JSON shows it */ }
-  const refused = a.status === "refused", state = refused ? (a.contract === "Revision" ? "SENT_BACK" : "REFUSED") : plan ? plan.state : "";
+  const refused = a.status === "refused", state = refused ? ({ Revision: "SENT_BACK", Cut: "REMOVED" }[a.contract] || "REFUSED") : plan ? plan.state : "";
   return h("div.action" + (a.agent ? ".sub" : "") + (refused ? ".refused" : ""), null,
     h("details", { "data-id": "action" },
       h("summary", null, h("span.at", null, duration(a.at_unix_ms - start)), h("span.who", null, who(a)),

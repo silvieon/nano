@@ -33,7 +33,7 @@ import grpc
 
 from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 
-from . import approvals, contracts, layers, recipes
+from . import approvals, contracts, layers, recipes, sourced
 from . import steps as step_planning
 from .catalog import ToolCatalog
 from .llm import LLMClient
@@ -388,6 +388,10 @@ def _submit_request(plan: RuntimePlan, plan_id: str, labels: dict[str, str], max
     )
 
 
+# Words that make a question one about this computer or this user, not about the world.
+_OWN_RE = re.compile(r"\b(i|me|my|mine|we|us|our|here|this|these|installed|running|nano|local|localhost)\b|\.[a-z]{2,4}(?=\s|\?|$)", re.I)
+
+
 async def _execute(
     stub: runtime_pb2_grpc.RuntimeServiceStub, plan: RuntimePlan, labels: dict[str, str], options: ChatOptions,
     timeout_s: float,
@@ -405,6 +409,14 @@ async def run_plan(stub, plan: RuntimePlan, labels: dict[str, str], timeout_s: f
     async for _ in _follow(stub, plan_id, timeout_s):
         pass
     return await stub.GetPlan(runtime_pb2.GetPlanRequest(plan_id=plan_id), timeout=10)
+
+
+def task_outputs(snapshot: runtime_pb2.PlanSnapshot, plan: RuntimePlan) -> list[dict[str, Any]]:
+    """The output of each task of ``plan``; {} for those that have none."""
+    from google.protobuf import json_format
+
+    found = {t.task_id: json_format.MessageToDict(t.output) for t in snapshot.tasks if t.HasField("output")}
+    return [found.get(t.id, {}) for t in plan.tasks]
 
 
 async def _run_quiet(stub, plan: RuntimePlan, labels: dict[str, str], timeout_s: float) -> dict[str, Any]:
@@ -455,7 +467,8 @@ async def run_chat(
                         options.trace.record(contracts.TurnResult(kind=kind, message=message))
                 for action in recorder.fresh() if recorder else ():
                     yield ChatEvent("action", action.model_dump(mode="json"))
-                yield ev
+                if ev.type != "tick":  # only there to let the actions through
+                    yield ev
     finally:
         if recorder:
             if kind == "cut_off":
@@ -588,13 +601,13 @@ async def _run_turn(
             "error": None, "usage": options.meter.totals(used_before), **extra,
         })
 
-    async def execute(plan: RuntimePlan, label: int | str, /, **info: Any) -> AsyncIterator[ChatEvent]:
+    async def execute(plan: RuntimePlan, label: int | str, /, actor: str = "", **info: Any) -> AsyncIterator[ChatEvent]:
         nonlocal snapshot, plan_state
         labels = {**base_labels, "chat.step": str(label), "tokens": str(_tokens(options.meter)),
                   "what": describe_tasks(plan)}
         plan_id, events = await _execute(stub, plan, labels, options, max(deadline - loop.time(), 0.1))
         plan_ids.append(plan_id)
-        options.trace.record(plan, plan_id=plan_id)
+        options.trace.record(plan, actor=actor, plan_id=plan_id)
         yield ChatEvent("plan", {
             "plan_id": plan_id, **info,
             "tasks": [{"task_id": t.id, "service": t.service, "operation": t.operation,
@@ -703,6 +716,39 @@ async def _run_turn(
         with contextlib.suppress(contracts.HandoffError):  # then every tool stays on offer
             kinds = list((await asyncio.to_thread(layers.route, llm, history_text, current)).kinds)
             kinds += ["device"] if intents and "device" not in kinds else []
+            if asks and "web" in kinds and not _OWN_RE.search(current):
+                kinds = ["web"]  # about the world: the small model likes to add "machine"
+    if kinds == ["web"] and not intents and cat.operation("web-search", "search") and cat.operation("web-search", "fetch"):
+        # A question about the world is answered from sources, or not at all.
+        events: asyncio.Queue[ChatEvent] = asyncio.Queue()
+
+        async def look(plan: RuntimePlan) -> list[dict[str, Any]]:
+            async for ev in execute(plan, "research", actor="researcher", step=0, attempts=0, auto="research"):
+                events.put_nowait(ev)
+            return task_outputs(snapshot, plan)
+
+        async def research() -> str:
+            desk = await sourced.gather(llm, current, look, must=True, before=history_text[-1000:])
+            text = await asyncio.to_thread(sourced.compose, llm, desk, False)
+            if text.sections:
+                return sourced.answer(text, desk.notes.notes)
+            return ("I found no source that answers this, so I'd rather not guess."
+                    + (f" I looked at: {', '.join(desk.looked_at)}" if desk.looked_at else ""))
+
+        working = asyncio.create_task(research())
+        try:
+            finished = False
+            while not finished and loop.time() < deadline:
+                finished = bool((await asyncio.wait({working}, timeout=0.25))[0])
+                while not events.empty():
+                    yield events.get_nowait()
+                yield ChatEvent("tick", {})
+        finally:
+            working.cancel()
+        async for ev in say(working.result() if finished else "I ran out of time before I had an answer from the sources."):
+            yield ev
+        yield done("reply")
+        return
     setbacks = 0  # calls that failed or were refused: the sorting may be what is wrong
     seen_calls: set[str] = set()    # since the last step that changed something
     failed_calls: set[str] = set()  # the ones of them that failed

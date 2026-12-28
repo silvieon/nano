@@ -62,6 +62,13 @@ def test_notes_are_sentences_of_the_page():
     assert layers.take_notes(Script(), "otters", "https://a.org", "Menu\nLogin", 1) == []
 
 
+def test_abbreviations_do_not_end_a_sentence():
+    page = "They live between Half Moon Bay and Pt. Conception in the U.S. State of California. Dr. Smith counted them twice."
+    assert list(c.sentences(page).values()) == [
+        "They live between Half Moon Bay and Pt. Conception in the U.S. State of California."]
+    assert len(c.statements("a.txt", page)) == 2
+
+
 def test_every_statement_needs_a_consistent_verdict():
     found = c.statements("a.txt", "Otters are found in many rivers. They hold hands while sleeping.")
     assert [s.id for s in found] == ["s1", "s2"]
@@ -94,34 +101,40 @@ def test_length_wanted(job, wanted):
     assert c.length_wanted(job) == wanted
 
 
-def write(llm, desk, path="a.txt", problem=lambda t: ""):
+def write(llm, desk, path="a.dot", problem=lambda t: ""):
     return layers.write(llm, [{"role": "system", "content": "W"}, {"role": "user", "content": "write it"}], path,
                         str.strip, problem, desk, 100)
 
 
+def diagram(*labels):
+    return "digraph { " + "; ".join(f'a{i} [label="Otter"]; b{i} [label="Sea"]; a{i} -> b{i} [label="{x}"]'
+                                    for i, x in enumerate(labels)) + " }"
+
+
 def test_the_writer_corrects_what_the_review_found():
     desk = layers.Desk("otters", c.Notes(notes=NOTES), researched=True)
-    llm = Script("They stay under water for 8 minutes.", judged(s1=("n1", "contradicted")),
-                 "They stay under water for five minutes.", judged(s1=("n1", "supported")))
+    llm = Script(diagram("dives 8 minutes"), judged(s1=("n1", "contradicted")),
+                 diagram("dives five minutes"), judged(s1=("n1", "supported")))
     assert "five" in write(llm, desk)
     assert [r for r, *_ in llm.calls] == ["writer", "reviewer", "writer", "reviewer"]
     assert "n1: Sea otters" in llm.calls[0][1][-1]["content"] and "CONTRADICTED" in llm.calls[2][1][-1]["content"]
     assert desk.review["open"] == [] and desk.summary() == " Facts from: https://a.org/1, https://b.org/2."
 
 
-def test_what_stays_wrong_is_cut_and_what_stays_open_is_reported():
-    desk = layers.Desk("otters", c.Notes(notes=NOTES), researched=True)
-    text = "They stay under water for 8 minutes. They like to play in snow."
-    bad = judged(s1=("n1", "contradicted"), s2=("none", "not_in_notes"))
-    assert write(Script(*[text, bad] * 3), desk) == "They like to play in snow."
-    assert desk.review["open"] == ['"They like to play in snow."'] and "Not found in those sources" in desk.summary()
-
-
 def test_a_failed_review_is_said_and_the_text_kept():
     desk = layers.Desk("otters", c.Notes(notes=NOTES), researched=True)
-    assert write(Script("They like to play in snow.", "x", "x"), desk) == "They like to play in snow."
+    text = diagram("plays in snow")
+    assert write(Script(text, "x", "x"), desk) == text
     assert "could not be compared" in desk.summary()
     assert "unchecked" in layers.Desk("otters", researched=True).summary() and layers.Desk("a poem").summary() == ""
+
+
+def test_a_verdict_and_its_note_have_to_fit():
+    llm = Script(judged(s1=("n1", "supported")))
+    layers.review(llm, c.statements("a.txt", "Otters are found in many rivers."), NOTES)
+    shapes = llm.calls[0][2]["properties"]["judgements"]["properties"]["s1"]["anyOf"]
+    assert [(x["properties"]["note"]["enum"], x["properties"]["verdict"]["enum"]) for x in shapes] == [
+        (["n1", "n2"], ["supported", "contradicted"]), (["none"], ["not_in_notes", "no_claim"])]
 
 
 def test_without_a_desk_only_code_checks():
