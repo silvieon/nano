@@ -304,6 +304,8 @@ def test_chat_stream_event_order(stack):
                 data[kind] = payload
                 if kind == "delta":
                     deltas.append(payload["content"])
+    assert kinds[0] == "action", "what was decided comes before what it started"
+    kinds = [k for k in kinds if k != "action"]
     assert kinds[0] == "plan" and kinds[-1] == "done" and kinds[-2] == "message"
     assert "task" in kinds and kinds.index("task") < kinds.index("delta")
     assert "".join(deltas) == data["message"]["content"]

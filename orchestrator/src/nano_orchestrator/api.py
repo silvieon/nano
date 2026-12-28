@@ -68,10 +68,11 @@ from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 from nano.service.v1 import service_pb2
 from nano_rpc import aio_channel
 
-from . import activity
+from . import activity, trace
 from .catalog import ToolCatalog
 from .chat import ChatEvent, ChatOptions, normalize_messages, record_usage, run_chat, run_plan
 from .compiler import PlanCompileError, compile_execution_graph
+from .contracts import Action
 from .llm import LLMClient
 from .models import ExecutionGraph, RuntimePlan, RuntimeTask
 from .runtime_client import _struct, plan_state_name, task_state_name
@@ -316,6 +317,7 @@ class _State:
         self._llm: LLMClient | None = None
         self._catalog: tuple[float, ToolCatalog] | None = None
         self._catalog_lock = asyncio.Lock()
+        self.finished: dict[str, dict[str, Any]] = {}  # plans that will not change any more
 
     def llm(self) -> LLMClient:
         if self._llm is None:
@@ -673,6 +675,78 @@ def create_app(
         resp = await state.stub.ListPlans(runtime_pb2.ListPlansRequest(limit=scan), timeout=20)
         found = await asyncio.to_thread(lambda: activity.agents([plan_json(p) for p in resp.plans]))
         return {"agents": found[:limit]}
+
+    @app.get("/v1/activity", dependencies=auth)
+    async def list_activity(limit: int = Query(40, ge=1, le=200)) -> dict[str, Any]:
+        """Runs, newest first: chat turns, and sub-agents that no chat turn started."""
+        resp = await state.stub.ListPlans(runtime_pb2.ListPlansRequest(limit=400), timeout=20)
+        plans = await asyncio.to_thread(lambda: [plan_json(p) for p in resp.plans])
+        try:
+            turns = (await tool("memory", trace.list_plan(limit)))["runs"]
+        except HTTPException as e:
+            if e.status_code < 500:
+                raise
+            turns = []  # sub-agents can still be shown
+        return {"runs": activity.runs(turns, plans, time.time())[:limit]}
+
+    async def finished_plan(plan_id: str) -> dict[str, Any] | None:
+        """A plan, asked for once when it is finished. None if the runtime no longer has it."""
+        if plan_id in state.finished:
+            return state.finished[plan_id]
+        try:
+            plan = await get_plan(plan_id)
+        except grpc.aio.AioRpcError as e:
+            if e.code() == grpc.StatusCode.NOT_FOUND:
+                return None
+            raise
+        if plan["state"] not in ("PENDING", "RUNNING", "PAUSED"):
+            while len(state.finished) >= 1000:
+                state.finished.pop(next(iter(state.finished)))
+            state.finished[plan_id] = plan
+        return plan
+
+    async def told(plan_id: str, task_id: str) -> list[Action]:
+        """What a sub-agent recorded, from the events of its task."""
+        texts = []
+        stream = state.stub.StreamTaskEvents(runtime_pb2.StreamTaskEventsRequest(
+            plan_id=plan_id, task_id=task_id, follow=False), timeout=20)
+        async for ev in stream:
+            if ev.WhichOneof("payload") == "tool_event" and ev.tool_event.WhichOneof("payload") == "progress" and (
+                    ev.tool_event.progress.phase == trace.PHASE):
+                texts.append(ev.tool_event.progress.message)
+        return trace.read(texts)
+
+    @app.get("/v1/activity/{run_id}", dependencies=auth)
+    async def get_activity(run_id: str) -> dict[str, Any]:
+        """Every action of a run, the orchestrator's and its sub-agents', and the plans they started."""
+        actions: list[Action] = []
+        plans: dict[str, dict[str, Any]] = {}
+        run = None
+        if run_id.startswith("chat-"):
+            found = await tool("memory", trace.get_plan(run_id))
+            actions = trace.read(found.pop("actions"))
+            run = found
+            todo = [a.plan_id for a in actions if a.plan_id]
+        else:
+            todo = [run_id]
+        while todo:
+            fetched = await asyncio.gather(*(finished_plan(p) for p in dict.fromkeys(todo) if p not in plans))
+            todo = []
+            for plan in filter(None, fetched):
+                plans[plan["plan_id"]] = plan
+                for task_id in activity.agent_tasks(plan):
+                    theirs = await told(plan["plan_id"], task_id)
+                    actions += theirs
+                    todo += [a.plan_id for a in theirs if a.plan_id]
+        if run is None and run_id not in plans:
+            raise HTTPException(404, f"no run {run_id!r}")
+        listed = activity.runs([run] if run else [], list(plans.values()) if run else [plans[run_id]], time.time())
+        if not listed:
+            raise HTTPException(404, f"plan {run_id!r} has no sub-agent")
+        shown = activity.ordered(actions)
+        return {"run": listed[0] | {"actions": len(shown), "refused": sum(a["status"] == "refused" for a in shown)},
+                "actions": shown,
+                "plans": {k: activity.plan_view(p) for k, p in plans.items()}}
 
     @app.get("/v1/usage", dependencies=auth)
     async def usage(days: int = Query(30, ge=1, le=366)) -> dict[str, Any]:

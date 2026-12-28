@@ -29,6 +29,7 @@
     <div class="brand"><span class="dot" data-health></span>Nano<small id="health-text"></small></div>
     <nav id="nav">
       <a href="#chat" data-view="chat">Chat</a>
+      <a href="#activity" data-view="activity">Activity</a>
       <a href="#agents" data-view="agents">Agents <span class="badge" id="agents-badge" hidden></span></a>
       <a href="#scheduled" data-view="scheduled">Scheduled</a>
       <a href="#usage" data-view="usage">Usage</a>
@@ -57,6 +58,22 @@
           <button id="send" class="primary" type="submit">Send</button>
         </div>
       </form>
+    </section>
+
+    <section id="view-activity" class="view page" hidden>
+      <header><h1>Activity</h1><p class="muted">What each layer handed to the next, as the typed objects Nano works with.
+        Refused means a check stopped it before it could do anything.</p></header>
+      <p class="notice" role="status" hidden></p>
+      <div id="runs-list"></div>
+      <div id="run" hidden>
+        <p><a href="#activity">All activity</a></p>
+        <div id="run-head"></div>
+        <div class="filters">
+          <label>Show <select id="run-who"></select></label>
+          <label class="check"><input type="checkbox" id="run-refused"> Refused only</label>
+        </div>
+        <div id="run-actions"></div>
+      </div>
     </section>
 
     <section id="view-agents" class="view page" hidden>

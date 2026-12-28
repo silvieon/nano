@@ -43,6 +43,8 @@ everywhere). Set a token before exposing it through an Ingress or a LAN bind.
 | `GET /v1/plans/{plan_id}/tasks/{task_id}` | One task | 200 |
 | `GET /v1/plans/{plan_id}/events` | SSE event stream (see below) | 200 `text/event-stream` |
 | `GET /v1/agents?limit=50` | Sub-agents, newest first, with their steps, tokens and reports | 200 |
+| `GET /v1/activity?limit=40` | Runs, newest first: chat turns, and sub-agents that no chat started | 200 |
+| `GET /v1/activity/{id}` | Every action of a run as a typed object: `actor`, `agent`, `contract`, `status` (`accepted`, `refused`), `problems`, `payload`. `plans` has the state of the plans they started | 200 |
 | `GET /v1/usage?days=30` | Model calls and tokens: total, by day, source, model and sub-agent | 200 |
 | `GET /v1/schedules?runs=5` | Scheduled tasks with their next run and last reports | 200 |
 | `POST /v1/schedules` | Create or replace one: `name`, `goal` and one of `cron`, `every_minutes`, `at` | 201 |

@@ -121,6 +121,7 @@ happens:
 | `plan` | `{plan_id, step, tasks: [{task_id, service, operation, arguments, depends_on}]}`: a step is starting. For `shell.run`, `arguments.command` is what runs |
 | `task` | a runtime event (`task_state` or `tool_event` with progress), as in the [events stream](http-api.md#events-sse) |
 | `confirm` | `{devices, tasks}`: a physical step is waiting for confirmation |
+| `action` | what the orchestrator just decided, as a typed object; the same as in `GET /v1/activity/{id}`, where `id` is its `run`. Those of sub-agents are progress events with phase `action` |
 | `delta` | `{content}`: the next piece of the assistant's text |
 | `message` | `{role, content}`: the complete assistant message |
 | `error` | `{code, message}` (planning or reply problems; the turn still ends normally) |

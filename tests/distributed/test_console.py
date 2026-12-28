@@ -93,6 +93,32 @@ def test_console(stack, page):
     page.reload()
     expect(page.locator(".msg.user")).to_have_text("write a greeting with greeter")
 
+    # what every layer did, from the message it led to
+    page.click(".msg-foot a")
+    expect(page.locator("#run-head")).to_contain_text("write a greeting with greeter")
+    expect(page.locator("#run-head")).to_contain_text("done")
+    rows = page.locator("#run-actions .action")
+    expect(rows.first).to_contain_text("orchestrator")
+    expect(rows.first).to_contain_text("TurnDecision")
+    expect(rows.last).to_contain_text("TurnResult")
+    expect(page.locator(".action.sub").first).to_contain_text("Job")
+    refused = page.locator(".action.refused")
+    expect(refused).to_have_count(1)
+    refused.locator("summary").first.click()
+    expect(refused).to_contain_text("JOB_NOT_DONE")
+    page.locator(".action.sub", has_text="shell.run").last.locator("summary").first.click()
+    expect(page.locator(".action.sub .call").last).to_contain_text("exit_code")
+    page.wait_for_timeout(2500)
+    expect(refused.locator("td").first).to_be_visible()  # polling leaves it open
+    shot(page, "activity-run")
+    page.select_option("#run-who", "greeter")
+    expect(page.locator(".action:not(.sub)")).to_have_count(0)
+    page.check("#run-refused")
+    expect(rows).to_have_count(1)
+    page.click("#run a[href='#activity']")
+    expect(page.locator("#runs-list .item")).to_have_count(1)
+    shot(page, "activity")
+
     # the tracker
     page.click("nav a[data-view=agents]")
     agent = page.locator("#agents-list .item")
@@ -123,6 +149,10 @@ def test_console(stack, page):
     expect(task.locator("details")).to_contain_text("done", timeout=60_000)
     task.locator("summary").click()
     expect(task.locator(".report")).to_contain_text("Installed greeter")
+    run = next(r for r in get(stack, "/v1/activity")["runs"] if r["source"] == "schedule")  # no chat turn started it
+    seen = get(stack, f"/v1/activity/{run['id']}")
+    assert seen["run"]["request"] == "morning-greeting" and seen["run"]["state"] == "SUCCEEDED"
+    assert [seen["actions"][i]["contract"] for i in (0, -1)] == ["Job", "JobResult"]
     task.get_by_role("button", name="Pause").click()
     expect(task).to_contain_text("paused")
     task.get_by_role("button", name="Edit").click()
@@ -197,7 +227,40 @@ def test_stopping_an_agent(stack, page):
 
 
 def test_foreign_requests_are_refused(stack):
-    for path in ("/v1/agents", "/v1/usage", "/v1/schedules", f"/v1/services?access_token={TOKEN}"):
+    for path in ("/v1/agents", "/v1/activity", "/v1/activity/chat-1", "/v1/usage", "/v1/schedules", f"/v1/services?access_token={TOKEN}"):
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(f"http://127.0.0.1:{stack.api.port}{path}", timeout=10)
         assert e.value.code == 401, path
+
+
+def test_the_handoffs_of_a_researched_job(make_cluster, monkeypatch, tmp_path, page):
+    from test_agents import researched_stack
+
+    problems: list[str] = []
+    page.on("pageerror", lambda e: problems.append(str(e)))
+    with researched_stack(make_cluster, monkeypatch, tmp_path) as (c, _ws, url):
+        page.goto(f"http://127.0.0.1:{c.api.port}/")
+        page.fill("#input", "please write a page about otters")
+        page.keyboard.press("Enter")
+        page.locator(".msg-foot a").click(timeout=60_000)
+        for actor, contract, text in (
+                ("router", "Route", "make"), ("researcher", "Selection", "1 sentence kept"),
+                ("researcher", "Notes", "1 note from 1 page"), ("writer", "Draft", "otters.md, 6 words"),
+                ("page", "Revision", "NUMBER_NOT_IN_NOTES")):
+            row = page.locator(".action", has=page.locator(f".who:text-is('{actor}')")).filter(
+                has=page.locator(f"code:text-is('{contract}')")).first
+            pw.expect(row).to_contain_text(text)
+        review = page.locator(".action", has=page.locator("code:text-is('Review')")).first
+        review.locator("summary").first.click()
+        pw.expect(review).to_contain_text("Sea otters dive for eight minutes.")
+        pw.expect(review).to_contain_text("supported")
+        notes = page.locator(".action", has=page.locator("code:text-is('Notes')"))
+        notes.locator("summary").first.click()
+        pw.expect(notes.locator("a")).to_have_attribute("href", f"{url}/otters")
+        shot(page, "activity-layers")
+        page.set_viewport_size({"width": 390, "height": 800})
+        page.emulate_media(color_scheme="dark")
+        page.wait_for_timeout(400)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        shot(page, "activity-phone-dark")
+    assert not problems

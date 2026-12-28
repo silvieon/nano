@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import copy
 import os
 import re
 import time
@@ -41,13 +42,16 @@ from google.protobuf import json_format
 
 from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 from nano_daemon import InvalidInput, Permanent, TaskContext, ToolDaemon, ToolError, Unavailable, kinds
+from nano_orchestrator import layers
 from nano_orchestrator.catalog import ToolCatalog
-from nano_orchestrator.chat import ChatOptions, describe_tasks, run_chat, run_plan
+from nano_orchestrator.chat import ChatOptions, describe_tasks, record_usage, run_chat, run_plan
+from nano_orchestrator.contracts import REVIEWED, Action, HandoffError, Job, JobResult, Notes, Refusal
 from nano_orchestrator.llm import LLMClient, load_llm_client
 from nano_orchestrator.models import RuntimePlan, RuntimeTask
 from nano_orchestrator.recipes import Done, next_step, recipe
 from nano_orchestrator.steps import wanted
-from nano_orchestrator.usage import Meter
+from nano_orchestrator.trace import PHASE, Tracer, on_loop
+from nano_orchestrator.usage import Meter, metered, usage_plan
 from nano_rpc import aio_channel
 
 S = "string"
@@ -182,6 +186,11 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
         trail: list[Done] = []         # installs, writes and commands, in order
         planned: dict[tuple[str, str], tuple[str, str]] = {}
         plan_ids: list[str] = []
+        def tell(action: Action) -> None:
+            ctx.progress(0.0, action.model_dump_json(), PHASE)
+
+        trace = Tracer(ctx.task_id, "agent", on_loop(asyncio.get_running_loop(), tell), name)
+        trace.record(Job(name=name, goal=goal, files=files, verify=verify))
         meter = Meter()  # one for all rounds; run_chat records what each round used
 
         async def unmet() -> str:
@@ -205,17 +214,25 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
             result = {"name": name, "status": status, "report": text, "commands": commands, "plan_ids": plan_ids,
                       "usage": meter.totals(), **extra}
             ctx.storage.put("last", {**result, "goal": goal, "finished": time.time()})
+            trace.record(JobResult(status=status, message=text[:3000]), refused=status == "failed")
             return result
 
         ctx.storage.put("last", {"name": name, "status": "running", "goal": goal, "started": time.time()})
-        text, problem = "", ""
+        text, problem, hopeless = "", "", ""
+        desk = None
         try:
+            if layers.wanted(client) and any(_is_written(f, content) for f in files):
+                desk = await research(goal, metered(client, meter), labels, ctx, trace)
+                if rows := meter.rows():
+                    await record_usage(stub(), usage_plan(rows, "agent", name))
+                client = copy.copy(client)
+                client.desk = desk
             for round_no in range(1, MAX_ROUNDS + 1):
                 text, done, finished = "", {}, False
                 turn = run_chat(
                     messages, stub=stub(), llm=client, catalog=cached, event_json=_event_json,
                     options=ChatOptions(timeout_s=max(1.0, deadline - time.monotonic()), max_steps=st.max_steps,
-                                        labels=labels, meter=meter,
+                                        labels=labels, meter=meter, trace=trace,
                                         situation=(lambda: situation(content, files, before, old, trail, labels)) if wanted(client) else None,
                                         instructions=ONE_STEP_INSTRUCTIONS if wanted(client) else INSTRUCTIONS),
                 )
@@ -235,6 +252,10 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
                             trail.append(Done(tool, what, ev.data["succeeded"]))
                         if tool in ("shell.run", "shell.install") and ev.data["succeeded"]:
                             commands.append(what if tool == "shell.run" else f"shell.install packages={what}")
+                        if tool == "shell.install" and not ev.data["succeeded"] and (
+                                stop := await for_the_user(ev.data["plan_id"])):
+                            hopeless = stop
+                            break
                         # A small model does not notice that it is done, and breaks what it made.
                         if (tool == "shell.run" and ev.data["succeeded"] and files and wanted(client)
                                 and not await unmet()):
@@ -245,6 +266,9 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
                     elif ev.type == "done":
                         done = ev.data
                 await turn.aclose()
+                if hopeless:
+                    problem = hopeless
+                    break
                 if finished:
                     text, problem = f"Made and checked: {', '.join(files)}.", ""
                     break
@@ -261,9 +285,13 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
                 else:
                     problem = await unmet()
                     if not problem:
+                        if files and wanted(client):  # not "as an AI I cannot create files"
+                            text = f"Made and checked: {', '.join(files)}."
                         break
                 if time.monotonic() >= deadline:
                     break
+                trace.record(JobResult(status="not_yet", message=text[:3000]),
+                             problems=[Refusal(code="JOB_NOT_DONE", message=problem)])
                 messages += [{"role": "assistant", "content": text},
                              {"role": "user", "content": f"The job is not done yet: {problem}\nWorked so far:\n"
                               + "\n".join(commands[-20:]) + "\nFind the cause, fix it and finish the job."}]
@@ -285,7 +313,56 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
             made |= {Path(d.what).name: f"SOURCE{Path(d.what).suffix}" for d in trail
                      if d.tool == "filesystem.write" and Path(d.what).name not in made}
             await remember(name, goal, text, [_general(c, made) for c in commands], verify, labels)
-        return report("done", text, verified=bool(verify or files), files=files)
+        if desk:
+            text += desk.summary()
+        return report("done", text, verified=bool(verify or files), files=files,
+                      **({"layers": layers.dump(desk)} if desk else {}))
+
+    async def for_the_user(plan_id: str) -> str:
+        """The error of a plan if only the user can fix it, like a full disk; trying again would only waste time."""
+        snapshot = await stub().GetPlan(runtime_pb2.GetPlanRequest(plan_id=plan_id), timeout=10)
+        return next((t.error.message for t in snapshot.tasks if t.HasField("error") and t.error.code == "DISK_FULL"), "")
+
+    async def research(job: str, client: Any, labels: dict[str, str], ctx: TaskContext, trace: Tracer) -> layers.Desk:
+        """Notes for the writer, from the web. A job goes on without them if there are none to be had."""
+        desk = layers.Desk(job)
+        client.trace = trace
+        cat = await catalog()
+        if not (cat.operation("web-search", "search") and cat.operation("web-search", "fetch")):
+            return desk
+        try:
+            order = await asyncio.to_thread(layers.order_research, client, job)
+        except HandoffError:
+            return desk
+        if not order.needed:
+            return desk
+        desk.researched = True
+        queries = list(dict.fromkeys(q.strip() for q in order.queries if q.strip()))
+        ctx.progress(0.0, f"look up: {'; '.join(queries)}", "research")
+
+        async def each(operation: str, argument: str, values: list[str], **more: Any) -> list[dict[str, Any]]:
+            if not values:
+                return []
+            plan = RuntimePlan(tasks=[RuntimeTask(id=f"r{i}", service="web-search", operation=operation, timeout_ms=30_000,
+                                                  arguments={argument: v, **more}) for i, v in enumerate(values)])
+            snapshot = await run_plan(stub(), plan, {**labels, "what": describe_tasks(plan)}, 45)
+            trace.record(plan, actor="researcher", plan_id=snapshot.plan_id)
+            out = {t.task_id: json_format.MessageToDict(t.output) for t in snapshot.tasks if t.HasField("output")}
+            return [out.get(f"r{i}", {}) for i in range(len(values))]
+
+        found = await each("search", "query", queries)
+        urls = layers.pages_to_read([r.get("candidates") or [] for r in found], layers.MAX_PAGES * 2)
+        used = 0
+        for url, page in zip(urls, await each("fetch", "url", urls, max_chars=40_000), strict=True):
+            with contextlib.suppress(HandoffError):
+                notes = await asyncio.to_thread(layers.take_notes, client, job, url, str(page.get("text") or ""),
+                                                len(desk.notes.notes) + 1)
+                desk.notes = Notes(notes=[*desk.notes.notes, *notes])
+                used += bool(notes)
+            if used == layers.MAX_PAGES:
+                break
+        trace.record(desk.notes, actor="researcher")
+        return desk
 
     async def look_at(files: list[str], labels: dict[str, str]) -> dict[str, dict[str, Any]]:
         """Size, time and first bytes of each file in the workspace; {} for those that are not there."""
@@ -377,6 +454,12 @@ def build_daemon(settings: Settings | None = None, *, llm_factory: Callable[[], 
         return ctx.storage.get("last") or {"name": args["name"], "status": "unknown"}
 
     return d
+
+
+def _is_written(file: str, job: str) -> bool:
+    """Whether the result is made from text or a diagram, whose facts can be looked up and reviewed."""
+    how = recipe(file, job)
+    return (how.source if how else file).rpartition(".")[2].lower() in REVIEWED
 
 
 def _general(command: str, names: dict[str, str]) -> str:

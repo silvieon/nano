@@ -5,14 +5,16 @@ import json
 import os
 import time
 from collections.abc import Iterator
-from typing import Protocol
+from dataclasses import dataclass
+from typing import Any, Protocol
 from urllib import request
 
 from dotenv import load_dotenv
 
-from . import steps
+from . import layers, steps
 from .catalog import ToolCatalog
 from .models import ExecutionGraph, TurnDecision
+from .trace import Tracer
 from .usage import Meter
 
 load_dotenv()
@@ -52,6 +54,15 @@ class JsonLLMClient:
         return ExecutionGraph.model_validate(payload)
 
 
+@dataclass(frozen=True)
+class Endpoint:
+    """Where one role's model is (layers.py)."""
+
+    base_url: str
+    api_key: str
+    model: str
+
+
 class OpenAICompatibleLLM:
     """LLM client for OpenAI-compatible chat-completions APIs."""
 
@@ -63,6 +74,8 @@ class OpenAICompatibleLLM:
         timeout: float = 300.0,
         reasoning_effort: str = "",
         one_step: bool = False,
+        layered: bool = False,
+        roles: dict[str, Endpoint] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -70,31 +83,50 @@ class OpenAICompatibleLLM:
         self.timeout = timeout
         self.reasoning_effort = reasoning_effort
         self.one_step = one_step  # plan one tool call at a time; see steps.py
+        self.layered = layered and one_step  # split into roles; see layers.py
+        self.roles = roles or {}  # models other than this one, by role
+        self.desk: layers.Desk | None = None  # what the writer of one job works with
         self.meter: Meter | None = None  # see usage.py
+        self.trace: Tracer | None = None  # see trace.py
 
-    def _request(self, payload: dict) -> request.Request:
-        if self.reasoning_effort:
+    def _request(self, payload: dict, at: Endpoint | None = None) -> request.Request:
+        base_url, api_key = (at.base_url, at.api_key) if at else (self.base_url, self.api_key)
+        if self.reasoning_effort and base_url == self.base_url:
             payload = {**payload, "reasoning_effort": self.reasoning_effort}
         return request.Request(
-            f"{self.base_url}/chat/completions",
+            f"{base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
             method="POST",
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
+                "Authorization": f"Bearer {api_key}",
             },
         )
 
-    def _count(self, usage: dict | None, started: float) -> None:
+    def _count(self, usage: dict | None, started: float, model: str = "") -> None:
         if self.meter is not None:
-            self.meter.add(self.model, usage, time.monotonic() - started)
+            self.meter.add(model or self.model, usage, time.monotonic() - started)
 
-    def _complete(self, payload: dict) -> str:
+    def _complete(self, payload: dict, at: Endpoint | None = None) -> str:
         started = time.monotonic()
-        with request.urlopen(self._request(payload), timeout=self.timeout) as response:
+        with request.urlopen(self._request(payload, at), timeout=self.timeout) as response:
             result = json.loads(response.read().decode("utf-8"))
-        self._count(result.get("usage"), started)
+        self._count(result.get("usage"), started, payload["model"])
         return _content_text(result["choices"][0]["message"]["content"])
+
+    def model_of(self, role: str) -> str:
+        return self.roles[role].model if role in self.roles else self.model
+
+    def complete(self, role: str, messages: list[dict[str, str]], *, max_tokens: int, temperature: float = 0.1,
+                 schema: dict[str, Any] | None = None) -> str:
+        """One call as ``role`` (layers.py), with the output held to ``schema`` if there is one."""
+        at = self.roles.get(role)
+        payload: dict[str, Any] = {"model": at.model if at else self.model, "temperature": temperature,
+                                   "max_tokens": max_tokens, "messages": messages}
+        if schema:
+            payload["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": role, "strict": False, "schema": schema}}
+        return self._complete(payload, at) if at else self._complete(payload)
 
     def decide(self, prompt: str) -> TurnDecision:
         """Next step of a chat turn: run a graph, ask a question, or reply."""
@@ -138,16 +170,11 @@ class OpenAICompatibleLLM:
             node, argument, about = missing
             path = str(node.arguments.get("path", ""))
             messages = steps.writer_messages(prompt, path, about)
-            for _ in range(3):
-                text = steps.unfenced(self._complete({
-                    "model": self.model, "temperature": 0.3, "max_tokens": steps.MAX_TEXT_TOKENS, "messages": messages}),
-                    path)
-                node.arguments[argument] = steps.exact(prompt, text)
-                if not (problem := steps.text_problem(path, text)
-                        or steps.missing_piece(messages[1]["content"], text)):
-                    break
-                messages = [*messages[:2], {"role": "assistant", "content": text}, {
-                    "role": "user", "content": f"{problem} Write the complete, corrected file. Only the file."}]
+            text = layers.write(
+                self, messages, path, lambda t: steps.unfenced(t, path),
+                lambda t: steps.text_problem(path, t) or steps.missing_piece(messages[1]["content"], t),
+                self.desk if self.layered else None, steps.MAX_TEXT_TOKENS)
+            node.arguments[argument] = steps.exact(prompt, text)
         return decision
 
     def chat(self, messages: list[dict[str, str]], *, stream: bool = False) -> str | Iterator[str]:
@@ -286,6 +313,22 @@ def load_custom_adapter(spec: str) -> LLMClient:
     return client
 
 
+def _role_endpoints(base_url: str, api_key: str, model: str) -> dict[str, Endpoint]:
+    """``NANO_LLM_<ROLE>_MODEL``, ``_BASE_URL`` and ``_API_KEY``, for roles that have a model of their own."""
+    out = {}
+    for role in layers.ROLES:
+        def setting(name: str, prefix: str = f"NANO_LLM_{role.upper()}_") -> str:
+            return os.getenv(prefix + name) or ""
+
+        url = setting("BASE_URL").rstrip("/")
+        if not (url or setting("MODEL")):
+            continue
+        # The main key is for the main endpoint only.
+        key = setting("API_KEY") or (api_key if not url or url == base_url.rstrip("/") else "local")
+        out[role] = Endpoint(url or base_url.rstrip("/"), key, setting("MODEL") or model)
+    return out
+
+
 def load_llm_client() -> LLMClient:
     """
     Construct the configured LLM provider.
@@ -324,6 +367,10 @@ def load_llm_client() -> LLMClient:
         if planning not in ("auto", "steps", "graph"):
             raise ValueError(f"NANO_LLM_PLANNING must be auto, steps or graph, not {planning!r}")
 
+        layered = os.getenv("NANO_LLM_LAYERS") or "on"
+        if layered not in ("on", "off"):
+            raise ValueError(f"NANO_LLM_LAYERS must be on or off, not {layered!r}")
+
         return OpenAICompatibleLLM(
             base_url=base_url,
             api_key=api_key,
@@ -331,6 +378,8 @@ def load_llm_client() -> LLMClient:
             timeout=float(os.getenv("NANO_LLM_TIMEOUT_S") or 300),
             reasoning_effort=os.getenv("NANO_LLM_REASONING_EFFORT", ""),
             one_step=planning == "steps" or (planning == "auto" and steps.is_local(base_url)),
+            layered=layered == "on",
+            roles=_role_endpoints(base_url, api_key, model),
         )
 
     if provider == "custom":

@@ -488,6 +488,47 @@ Tested live with `mistral` (7B) through Ollama on the whole stack, with a 16k co
 - **Still weak:** open-ended research, and jobs without a recipe.
 - **Not run here:** `shell.install` on Linux, in Docker or in Kubernetes.
 
+## Part 10: Roles with strict handoffs
+
+A job of a small model is split into roles. Each has one prompt, a JSON schema it
+cannot write outside of, and a check by code; what they pass on are the typed
+models in `contracts.py`. A handoff that fails its check goes back with coded
+reasons, like an ExecutionGraph that fails validation.
+
+- **Router**: sorts a request into kinds of work, which decide the tools on offer. After
+  two failed or refused calls every tool is offered again.
+- **Researcher**: decides whether facts are needed and what to search, then picks
+  sentences from the pages by id. Notes are therefore always verbatim, with a source.
+- **Writer**: gets the notes as its only facts. Length is counted by code.
+- **Reviewer**: must give a verdict and a note for every statement. Numbers are compared
+  by code whatever it says. After two corrections, what the notes contradict is cut
+  out, and what they do not mention is named in the reply with the sources.
+
+This applies to documents and Graphviz diagrams, not to spreadsheets or charts.
+A role can have its own model (`NANO_LLM_WRITER_MODEL` and so on).
+`NANO_LLM_LAYERS=off` turns the roles off.
+
+- **Tested:** unit tests, and the whole path on the real runtime with a scripted model.
+- **Not measured:** whether it lowers the number of wrong claims with a real model, and
+  how much time it costs. The live comparison was started and stopped (the GPU was in use).
+- **Limits:** "supported" is a small model's judgement, except for numbers. A source can
+  be wrong. Circular reasoning is not noticed. Some sites, including Wikipedia,
+  refuse programs without a contact (`NANO_WEB_CONTACT`).
+
+### Activity: what every layer did
+
+Every object that one layer hands to another is recorded as an `Action`: who made it, which
+contract it is, accepted or refused (with codes and reasons), the model and the time.
+That covers planner decisions, plans, role handoffs, and the jobs and results of
+sub-agents. The console shows them under **Activity**, live, each with its full object;
+plans carry the state and results of their tasks. The same is at `GET /v1/activity`.
+
+- The orchestrator's actions are kept by the memory daemon (last 500 turns), those of
+  sub-agents in the runtime's event store. Without the memory daemon, chat turns are not kept.
+- Long texts are cut in the record, and the cut is marked.
+- `POST /v1/requests` and `POST /v1/plans` do not go through the layers and are only
+  listed under Tools, except for sub-agents started that way.
+
 ## Repo cleanup
 
 - One Cargo workspace (per-crate `Cargo.lock`s removed; shared `target/`).

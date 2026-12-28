@@ -32,6 +32,9 @@ headless HTTP/JSON + SSE gateway for frontends
 | `compiler.py` | ExecutionGraph → RuntimePlan |
 | `planning.py` | `plan_request(request, llm, catalog=...)`: generate → validate → repair |
 | `steps.py` | one tool call at a time, for small local models: call schema, prompts, checks on written text |
+| `contracts.py` | what the roles of a small model hand each other: typed, versioned, checked by code |
+| `trace.py`, `activity.py` | the record of what each layer produced (`contracts.Action`), and the runs shown under Activity |
+| `layers.py` | those roles: router, researcher, writer, reviewer |
 | `recipes.py` | how to make a file of a given type (which tool to install, what to run), used with `steps.py` |
 | `catalog.py` | `ToolCatalog`: deployed services/operations, prompt rendering, validation |
 | `llm.py` | `LLMClient` protocol, OpenAI-compatible client, custom adapters |

@@ -108,15 +108,18 @@ $("signout-dlg").addEventListener("close", () => {
 
 const VIEWS = {
   chat: { title: "Chat" },
+  activity: { title: "Activity", load: loadActivity, every: 2000 },
   agents: { title: "Agents", load: loadAgents, every: 3000 },
   scheduled: { title: "Scheduled", load: loadSchedules, every: 10000 },
   usage: { title: "Usage", load: loadUsage, every: 60000 },
   tools: { title: "Tools", load: loadTools, every: 15000 },
 };
-let view = "chat", pollTimer = 0, pollRun = 0;
+let view = "chat", pollTimer = 0, pollRun = 0, runId = "";
+const decode = (s) => { try { return decodeURIComponent(s); } catch { return ""; } };
 
 function route() {
-  const name = location.hash.slice(1);
+  const [name, ...rest] = location.hash.slice(1).split("/");
+  runId = name === "activity" ? decode(rest.join("/")) : "";
   view = Object.hasOwn(VIEWS, name) ? name : "chat";
   for (const v of Object.keys(VIEWS)) $("view-" + v).hidden = v !== view;
   for (const a of $("nav").children) {
@@ -253,6 +256,9 @@ function mark(state) {
   if (["SUCCEEDED", "DONE"].includes(s)) return ["✓", "ok", "done"];
   if (["FAILED", "TIMED_OUT"].includes(s)) return ["✕", "bad", "failed"];
   if (s === "CANCELLED") return ["■", "bad", "stopped"];
+  if (s === "REFUSED") return ["✕", "bad", "refused"];
+  if (s === "SENT_BACK") return ["↩", "bad", "sent back"];
+  if (s === "CUT_OFF") return ["–", "", "cut off"];
   if (["SKIPPED", "MISSED"].includes(s)) return ["–", "", s.toLowerCase()];
   if (s === "PAUSED") return ["❚❚", "", "paused"];
   if (["PENDING", "ACCEPTED"].includes(s)) return ["○", "run", "waiting"];
@@ -341,12 +347,12 @@ function renderChats() {
     h("button.x", { type: "button", title: "Delete", "aria-label": `Delete “${c.title}”`, onclick: () => removeChat(c) }, "×"))));
 }
 
-function stepEl(t) {
+function stepEl(t, run) {
   const isAgent = t.service === "agents" && t.operation === "run";
   const err = t.error ? t.error.message || t.error.code : "";
   return h("div.step", { "data-task": t.task_id }, iconEl(t.state),
     h("span.what", null, h("code", null, `${t.service}.${t.operation}`), t.command ? " " + t.command.slice(0, 200) : "",
-      isAgent ? [" ", h("a", { href: "#agents" }, "follow it")] : null, err ? " " + err : ""));
+      isAgent ? [" ", h("a", { href: typeof run === "string" ? runLink(run) : "#agents" }, "follow it")] : null, err ? " " + err : ""));
 }
 function actionsEl(meta) {
   if (!meta || turn) return null;
@@ -366,10 +372,12 @@ function messageEl(m, isLast) {
   }
   const meta = m.meta || {}, u = meta.usage;
   return h("div.msg.assistant" + (meta.kind === "error" ? ".error" : ""), null,
-    meta.tasks && meta.tasks.length ? h("div.steps", null, meta.tasks.map(stepEl)) : null,
+    meta.tasks && meta.tasks.length ? h("div.steps", null, meta.tasks.map((t) => stepEl(t, meta.run))) : null,
     h("div.body", null, markdown(visible(m.content))),
     isLast ? actionsEl(meta) : null,
-    u && u.calls ? h("div.msg-foot", null, `${compact(u.input_tokens + u.output_tokens)} tokens, ${plural(u.calls, "model call")}`) : null);
+    (u && u.calls) || meta.run ? h("div.msg-foot", null,
+      u && u.calls ? `${compact(u.input_tokens + u.output_tokens)} tokens, ${plural(u.calls, "model call")}` : null,
+      u && u.calls && meta.run ? " · " : null, meta.run ? h("a", { href: runLink(meta.run) }, "activity") : null) : null);
 }
 function renderChat() {
   renderChats();
@@ -421,15 +429,18 @@ async function send(text) {
         for (const t of data.tasks) {
           const row = { plan_id: data.plan_id, task_id: t.task_id, service: t.service, operation: t.operation, state: "PENDING",
                         command: t.service === "shell" ? t.arguments.command : undefined };
-          live.meta.tasks.push(row); steps.append(row._el = stepEl(row));
+          live.meta.tasks.push(row); steps.append(row._el = stepEl(row, live.meta.run));
         }
         scroll();
       } else if (event === "task" && data.type === "task_state") {
         const row = live.meta.tasks.findLast((t) => t.task_id === data.task_id && (!data.plan_id || t.plan_id === data.plan_id));
         if (row) {
           row.state = data.task_state.state; row.error = data.task_state.error;
-          const el = stepEl(row); row._el.replaceWith(el); row._el = el;
+          const el = stepEl(row, live.meta.run); row._el.replaceWith(el); row._el = el;
         }
+      } else if (event === "action") { live.meta.run = data.run; typing.textContent = doing(data); }
+      else if (event === "task" && data.tool_event && data.tool_event.progress && data.tool_event.progress.phase === "action") {
+        try { typing.textContent = doing(JSON.parse(data.tool_event.progress.message)); } catch { /* cut short */ }
       } else if (event === "confirm") typing.textContent = "Waiting for your confirmation";
       else if (event === "delta") { live.content += data.content; typing.textContent = ""; drawn ||= requestAnimationFrame(draw); }
       else if (event === "message") finalText = data.content;
@@ -449,7 +460,7 @@ async function send(text) {
   cancelAnimationFrame(drawn);
   if (finalText !== null) live.content = finalText;
   if (done) {
-    Object.assign(live.meta, { kind: done.kind, options: done.options || [], plan_ids: done.plan_ids || [], usage: done.usage });
+    Object.assign(live.meta, { kind: done.kind, options: done.options || [], plan_ids: done.plan_ids || [], usage: done.usage, run: done.id });
     if (!live.meta.tasks.length && done.tasks) live.meta.tasks = done.tasks;
   }
   for (const t of live.meta.tasks) delete t._el;
@@ -494,6 +505,111 @@ $("composer-form").addEventListener("submit", (e) => {
 });
 $("new").addEventListener("click", () => openChat(null));
 
+// -- activity -----------------------------------------------------------------
+
+const runLink = (id) => "#activity/" + seg(id || "");
+const quoted = (s, n = 90) => { s = String(s ?? "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
+const callText = (t) => {
+  const first = Object.values(t.arguments || {}).find((v) => typeof v === "string" && v.trim());
+  return `${t.service}.${t.operation}` + (first ? " " + quoted(first) : "");
+};
+/** One line per kind of object. Every object can also be opened in full. */
+const SUMMARY = {
+  Route: (p) => (p.kinds || []).join(", "),
+  TurnDecision: (p) => p.action === "run" ? "run " + ((p.graph || {}).nodes || []).map(callText).join("; ") : `${p.action}: ${quoted(p.message)}`,
+  RuntimePlan: (p) => (p.tasks || []).map(callText).join("; "),
+  TurnResult: (p) => `${p.kind}: ${quoted(p.message)}`,
+  Job: (p) => quoted(p.goal) + (p.files.length ? ` (${p.files.join(", ")})` : ""),
+  JobResult: (p) => `${p.status.replaceAll("_", " ")}: ${quoted(p.message)}`,
+  ResearchOrder: (p) => p.needed ? "look up " + p.queries.map((q) => `“${q}”`).join(", ") : "no facts needed",
+  Selection: (p) => plural(p.keep.length, "sentence") + " kept" + (p.keep.length ? ": " + p.keep.join(", ") : ""),
+  Notes: (p) => `${plural(p.notes.length, "note")} from ${plural(new Set(p.notes.map((n) => n.source)).size, "page")}`,
+  WritingOrder: (p) => `${p.path}, ${plural(p.notes.length, "note")}` + (p.words_min ? `, ${p.words_min} to ${p.words_max} words` : ""),
+  Draft: (p) => `${p.path}, ${plural(p.words, "word")}`,
+  Review: (p) => {
+    const n = {}; for (const j of Object.values(p.judgements)) n[j.verdict] = (n[j.verdict] || 0) + 1;
+    return Object.entries(n).map(([k, v]) => `${v} ${k.replaceAll("_", " ")}`).join(", ");
+  },
+  Revision: (p) => p.problems.map((x) => x.code).join(", "),
+};
+/** Refused output can have any shape. */
+function summary(a) {
+  try { const s = SUMMARY[a.contract](a.payload); if (typeof s === "string" && !s.includes("undefined")) return s; } catch { /* below */ }
+  return quoted(a.payload.raw ?? JSON.stringify(a.payload));
+}
+const who = (a) => a.agent && a.actor === "agent" ? a.agent : a.actor;
+const doing = (a) => `${who(a)}: ${a.contract} ${a.status === "refused" ? "refused" : quoted(summary(a), 70)}`;
+
+const json = (v) => h("pre", null, h("code", null, JSON.stringify(v, null, 2)));
+const table = (head, rows) => h("div.table-wrap", null, h("table", null, h("thead", null, h("tr", null, head.map((x) => h("th", null, x)))),
+  h("tbody", null, rows.map((r) => h("tr", null, r.map((x) => h("td", null, x)))))));
+const linkTo = (url) => /^https?:\/\//.test(url) ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, url) : url;
+const DETAIL = {
+  RuntimePlan: (p, { plan }) => (p.tasks || []).map((t) => {
+    const now = plan && plan.tasks.find((x) => x.task_id === t.id);
+    return h("div.call", null, h("div.step", null, now ? iconEl(now.state) : null, h("code", null, `${t.service}.${t.operation}`),
+      t.depends_on.length ? h("span.muted", null, "after " + t.depends_on.join(", ")) : null),
+      json(t.arguments), now && now.error ? h("p.error-text", null, `${now.error.code}: ${now.error.message}`) : null,
+      now && now.output ? [h("div.muted.small", null, "Result"), json(now.output)] : null);
+  }),
+  Notes: (p) => p.notes.length ? table(["Note", "Text from the page", "Source"], p.notes.map((n) => [n.id, n.text, linkTo(n.source)])) : null,
+  Draft: (p) => h("pre", null, h("code", null, p.text)),
+  Review: (p, { said }) => table(["Statement", "Verdict", "Note"], Object.entries(p.judgements).map(([id, j]) =>
+    [(said || {})[id] || id, j.verdict.replaceAll("_", " "), j.note])),
+};
+function actionEl({ a, plan, said, start }) {
+  let detail = null;
+  try { detail = DETAIL[a.contract] && DETAIL[a.contract](a.payload, { plan, said }); } catch { /* the JSON shows it */ }
+  const refused = a.status === "refused", state = refused ? (a.contract === "Revision" ? "SENT_BACK" : "REFUSED") : plan ? plan.state : "";
+  return h("div.action" + (a.agent ? ".sub" : "") + (refused ? ".refused" : ""), null,
+    h("details", { "data-id": "action" },
+      h("summary", null, h("span.at", null, duration(a.at_unix_ms - start)), h("span.who", null, who(a)),
+        h("code", null, a.contract), h("span.what", null, summary(a)), state ? stateEl(state) : null),
+      a.problems.length ? table(["Refused because", ""], a.problems.map((p) => [h("code", null, p.code), (p.item ? p.item + ": " : "") + p.message])) : null,
+      a.model ? h("p.muted.small", null, `${a.model}, ${duration(a.seconds * 1000)}`) : null,
+      detail, h("details", { "data-id": "raw", open: !detail }, h("summary", null, "Object"), json(a.payload))));
+}
+let shownRun = null;
+function drawRun() {
+  const { run, actions, plans } = shownRun, mine = $("run-who").value, live = ["RUNNING", "PENDING"].includes(run.state);
+  const last = actions.at(-1), busy = Object.values(plans).some((p) => ["RUNNING", "PENDING"].includes(p.state));
+  sync($("run-head"), [{ ...run, busy, last: last && last.at_unix_ms }], (r) => r.id, (r) => h("div.item", null,
+    h("div.item-head", null, h("span.name", null, r.request || "(no text)"), stateEl(r.state),
+      h("span.meta", null, `${when(r.created_unix_ms)}, ${plural(actions.length, "action")}, ${number(r.refused)} refused`)),
+    live && !busy && last ? h("p.goal.muted", null, "Waiting for the model since ", h("span", { "data-since": last.at_unix_ms },
+      duration(Date.now() - last.at_unix_ms))) : null));
+  const groups = ["everyone", "orchestrator", ...new Set(actions.map((a) => a.agent).filter(Boolean))];
+  if (groups.join("\n") !== [...$("run-who").options].map((o) => o.value).join("\n")) {
+    $("run-who").replaceChildren(...groups.map((g) => h("option", { value: g, selected: g === mine }, g)));
+  }
+  const said = {}, items = [];
+  for (const a of actions) {
+    if (a.contract === "Draft") said[a.agent] = Object.fromEntries((a.payload.statements || []).map((s) => [s.id, s.text]));
+    items.push({ a, plan: plans[a.plan_id], start: actions[0].at_unix_ms, said: a.contract === "Review" ? said[a.agent] : undefined });
+  }
+  const picked = $("run-who").value;
+  sync($("run-actions"), items.filter(({ a }) => (!$("run-refused").checked || a.status === "refused")
+    && (picked === "everyone" || (picked === "orchestrator" ? !a.agent : a.agent === picked))),
+  (i) => i.a.id, actionEl, "Nothing here yet.");
+}
+$("run-who").addEventListener("change", drawRun);
+$("run-refused").addEventListener("change", drawRun);
+async function loadActivity() {
+  const id = runId;
+  $("runs-list").hidden = !!id; $("run").hidden = !id || !shownRun || shownRun.run.id !== id;
+  if (id) {
+    const got = await getJSON("v1/activity/" + seg(id));
+    if (id !== runId) return;
+    shownRun = got; $("run").hidden = false; drawRun();
+    return;
+  }
+  const { runs } = await getJSON("v1/activity");
+  sync($("runs-list"), runs, (r) => r.id, (r) => h("a.item.run", { href: runLink(r.id) },
+    h("div.item-head", null, h("span.name", null, quoted(r.request, 160) || "(no text)"), stateEl(r.state),
+      h("span.meta", null, `${ORIGIN[r.source] || r.source}, ${when(r.created_unix_ms)}`))),
+  "Nothing yet. Every request appears here with what the orchestrator and its agents did about it.");
+}
+
 // -- agents -------------------------------------------------------------------
 
 function agentEl(a) {
@@ -503,7 +619,7 @@ function agentEl(a) {
   const err = a.error ? a.error.message || a.error.code : "";
   return h("div.item", null,
     h("div.item-head", null, h("span.name", null, a.name), stateEl(running ? a.state : a.status),
-      h("span.meta", null, time, `, ${plural(a.steps.length, "step")}, ${compact(a.tokens)} tokens`),
+      h("span.meta", null, time, `, ${plural(a.steps.length, "step")}, ${compact(a.tokens)} tokens, `, h("a", { href: runLink(a.run) }, "activity")),
       running ? h("span.buttons", null, action("Stop", () =>
         post(`v1/plans/${seg(a.plan_id)}/tasks/${seg(a.task_id)}/cancel`, { reason: "stopped from the web console" }), { sure: "Really stop?" })) : null),
     a.goal && a.goal !== a.request ? h("p.goal", null, a.goal) : null,
@@ -527,7 +643,7 @@ async function loadAgents() {
   "No sub-agents yet. Nano starts one when a request takes research or several tries, like installing a program and learning to use it.");
 }
 setInterval(() => {
-  if (view === "agents") for (const el of document.querySelectorAll("[data-since]")) el.textContent = duration(Date.now() - el.dataset.since);
+  if (view === "agents" || view === "activity") for (const el of document.querySelectorAll("[data-since]")) el.textContent = duration(Date.now() - el.dataset.since);
 }, 1000);
 
 // -- scheduled tasks ----------------------------------------------------------
@@ -713,7 +829,7 @@ async function loadTools() {
   sync($("plans-list"), p.plans, (x) => x.plan_id, (x) => h("div.item", null,
     h("div.item-head", null, stateEl(x.state), h("span", null, x.labels.request || x.labels.what || x.plan_id),
       h("span.meta", null, when(x.created_unix_ms))),
-    h("details", { "data-id": "tasks" }, h("summary", null, plural(x.tasks.length, "task")), x.tasks.map(stepEl))), "No plans yet.");
+    h("details", { "data-id": "tasks" }, h("summary", null, plural(x.tasks.length, "task")), x.tasks.map((t) => stepEl(t)))), "No plans yet.");
 }
 
 // -- start --------------------------------------------------------------------

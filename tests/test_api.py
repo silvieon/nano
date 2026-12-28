@@ -128,7 +128,7 @@ def test_openapi_schema_lists_frontend_routes():
     for p in (
         "/v1/requests", "/v1/plans", "/v1/plans/{plan_id}", "/v1/plans/{plan_id}/events",
         "/v1/plans/{plan_id}/cancel", "/v1/plans/{plan_id}/tasks/{task_id}/{command}", "/v1/services",
-        "/v1/agents", "/v1/usage", "/v1/schedules", "/v1/schedules/{name}", "/v1/schedules/{name}/{command}",
+        "/v1/agents", "/v1/activity", "/v1/activity/{run_id}", "/v1/usage", "/v1/schedules", "/v1/schedules/{name}", "/v1/schedules/{name}/{command}",
     ):
         assert p in paths, p
 

@@ -38,8 +38,13 @@ harness does more of the work:
 - The job ends as soon as the files pass the check. A result made from another
   job's source file is refused.
 
-The check covers the form, not the facts: read what a small model wrote. Results
-with mistral 7B are in [BUILDOUT_REPORT.md](../../BUILDOUT_REPORT.md), Part 9.
+- Documents and diagrams are researched, written and reviewed by separate roles
+  ([layers.py](../../orchestrator/src/nano_orchestrator/layers.py)). The report names the
+  sources, and the statements that are not in them.
+- A full disk ends the job at once, since only the user can fix it.
+
+A review by a small model misses things, and sources can be wrong: read the result.
+More in [BUILDOUT_REPORT.md](../../BUILDOUT_REPORT.md), Parts 9 and 10.
 
 | Variable | Default | |
 |---|---|---|

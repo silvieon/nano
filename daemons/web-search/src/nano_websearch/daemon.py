@@ -23,6 +23,7 @@ Configuration (TOML ``NANO_WEB_SEARCH_CONFIG`` and/or environment)::
     [fetch]
     max_bytes = 2097152                      # NANO_WEB_MAX_FETCH_BYTES
     allow_private = false                    # NANO_WEB_ALLOW_PRIVATE
+    contact = ""                             # NANO_WEB_CONTACT: told to every site fetched
 """
 
 from __future__ import annotations
@@ -82,6 +83,8 @@ class Settings:
             else bool(fetch.get("allow_private", False))
         )
         self.timeout_s = float(fetch.get("timeout_s", 20))
+        contact = " ".join((env.get("NANO_WEB_CONTACT") or fetch.get("contact", "")).split())
+        self.user_agent = USER_AGENT.replace(")", f"; {contact})") if contact else USER_AGENT
 
         if env.get("NANO_SEARXNG_URL"):
             prov.setdefault("searxng", {})["base_url"] = env["NANO_SEARXNG_URL"]
@@ -204,7 +207,7 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
         if c is None or c.is_closed:
             c = client_holder["c"] = httpx.AsyncClient(
                 timeout=httpx.Timeout(st.timeout_s),
-                headers={"User-Agent": USER_AGENT},
+                headers={"User-Agent": st.user_agent},
                 limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
             )
         return c

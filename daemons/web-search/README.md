@@ -15,5 +15,10 @@ Select providers with `NANO_SEARCH_PROVIDERS=duckduckgo,searxng`.
 **SSRF guard:** `fetch` refuses private, loopback, link-local and reserved
 addresses unless `fetch.allow_private` / `NANO_WEB_ALLOW_PRIVATE=1`.
 
+**Contact:** some sites, Wikipedia among them, answer 403 to programs that do not say
+who runs them. `NANO_WEB_CONTACT` (an address or a page about your Nano) is then sent
+to every site that is fetched, so choose something you do not mind being public.
+Nano does not pretend to be a browser.
+
 If one provider fails, the search still returns results from the others.
 Only an all-provider failure is an error, and it is retryable when the cause is.

@@ -43,6 +43,7 @@ from .compiler import PlanCompileError, compile_execution_graph
 from .graph_utils import iter_refs
 from .llm import LLMClient
 from .models import ExecutionGraph, RuntimePlan, RuntimeTask, TurnDecision
+from .trace import Tracer
 from .validation import ValidationFailure, validate_execution_graph
 
 MAX_MEMORY_CHARS = 8_000
@@ -665,7 +666,7 @@ def _failure(code: str, message: str) -> ValidationFailure:
 
 
 def decide_turn(
-    prompt: str, llm: LLMClient, catalog: ToolCatalog | None, max_repairs: int = 2,
+    prompt: str, llm: LLMClient, catalog: ToolCatalog | None, max_repairs: int = 2, trace: Tracer | None = None,
 ) -> tuple[TurnDecision, RuntimePlan | None, int]:
     """Ask the planner for the next step; validate and repair a ``run`` graph.
 
@@ -685,13 +686,21 @@ def decide_turn(
         return TurnDecision(action="run", graph=result.graph), result.plan, result.context.attempts
 
     failures: list[ValidationFailure] = []
+
+    def refused(found: list[ValidationFailure], decision: TurnDecision | None = None) -> None:
+        if trace is not None:
+            trace.record(decision or "TurnDecision", {}, problems=found, model=getattr(llm, "model", ""),
+                         seconds=time.monotonic() - started)
+
     attempt_prompt = prompt
     said = prompt.rpartition("CURRENT USER MESSAGE\n\n")[2].partition("\n\nSTEPS ALREADY RUN THIS TURN\n")[0]
     for attempt in range(max_repairs + 1):
+        started = time.monotonic()
         try:
             decision = llm.next_step(attempt_prompt, catalog) if one_step else llm.decide(attempt_prompt)
         except (ValidationError, ValueError, TypeError) as e:
             failures.append(_failure("LLM_OUTPUT_INVALID", str(e)[:500]))
+            refused(failures[-1:])
             attempt_prompt = (f"{prompt}\n\nYOUR PREVIOUS OUTPUT WAS NOT A VALID "
                               f"{'ANSWER' if one_step else 'TurnDecision'}:\n{str(e)[:800]}")
             continue
@@ -718,6 +727,7 @@ def decide_turn(
             except PlanCompileError as e:
                 current = [_failure("COMPILE_FAILED", str(e))]
         failures.extend(current)
+        refused(current, decision)
         listing = "\n".join(f"- [{f.code}] {f.node_id or 'graph'}: {f.message}" for f in current)
         if one_step:
             node = graph.nodes[0]

@@ -16,7 +16,8 @@ only ``confirm``, which planners cannot call, sets it.
 
 ``usage_add`` and ``usage_report`` keep the count of model calls (see
 ``nano_orchestrator.usage``). They are for Nano itself (``x-nano-internal``):
-planners do not see them.
+planners do not see them. So are ``trace_add``, ``trace_list`` and ``trace_get``,
+the record of what each layer did (``nano_orchestrator.trace``).
 
 Storage is one SQLite database in the daemon's state directory (run one
 replica; it is the system of record).
@@ -36,6 +37,7 @@ from typing import Any
 from nano_daemon import InvalidInput, NotFound, TaskContext, ToolDaemon
 
 S = "string"
+KEEP_RUNS = 500  # chat turns whose actions are kept
 
 CATEGORIES: dict[str, str] = {
     "devices": "Physical or network devices: printers, cameras, NAS, routers, sensors. "
@@ -101,6 +103,22 @@ class MemoryStore:
                     PRIMARY KEY (task_id, model)
                 );
                 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+                CREATE TABLE IF NOT EXISTS runs (
+                    run TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    request TEXT NOT NULL,
+                    created REAL NOT NULL,
+                    updated REAL NOT NULL,
+                    done INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS runs_created ON runs(created);
+                CREATE TABLE IF NOT EXISTS actions (
+                    id TEXT PRIMARY KEY,
+                    run TEXT NOT NULL,
+                    at INTEGER NOT NULL,
+                    json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS actions_run ON actions(run, at);
                 """
             )
 
@@ -161,6 +179,31 @@ class MemoryStore:
             else:
                 rows = self._db.execute("SELECT * FROM entries ORDER BY updated DESC").fetchall()
         return [self._row(r) for r in rows]
+
+    def trace_add(self, run: str, source: str, request: str, actions: list[dict[str, Any]], done: bool) -> None:
+        now = time.time()
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run) DO UPDATE SET "
+                "updated = excluded.updated, done = MAX(done, excluded.done)", (run, source, request, now, now, int(done)))
+            self._db.executemany(
+                "INSERT OR IGNORE INTO actions VALUES (?, ?, ?, ?)",
+                [(str(a["id"]), run, int(a["at"]), str(a["json"])) for a in actions])
+            old = "SELECT run FROM runs ORDER BY created DESC LIMIT -1 OFFSET ?"
+            self._db.execute(f"DELETE FROM actions WHERE run IN ({old})", (KEEP_RUNS,))
+            self._db.execute(f"DELETE FROM runs WHERE run IN ({old})", (KEEP_RUNS,))
+            self._db.commit()
+
+    def trace_list(self, limit: int) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute(
+                "SELECT * FROM runs ORDER BY created DESC LIMIT ?", (limit,))]
+
+    def trace_get(self, run: str) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._db.execute("SELECT * FROM runs WHERE run = ?", (run,)).fetchone()
+            rows = self._db.execute("SELECT json FROM actions WHERE run = ? ORDER BY at, rowid", (run,)).fetchall()
+        return {**dict(r), "actions": [a["json"] for a in rows]} if r else None
 
     def usage_add(self, task_id: str, source: str, name: str, rows: list[dict[str, Any]]) -> None:
         """Keyed by task, so a retried task is counted once."""
@@ -421,6 +464,38 @@ def build_daemon(**daemon_kwargs: Any) -> ToolDaemon:
     )
     async def usage_report(ctx: TaskContext, args: dict) -> dict:
         return await asyncio.to_thread(db().usage_report, max(1, min(int(args.get("days") or 30), 366)))
+
+    @d.operation(
+        "trace_add",
+        description="Record what the layers did in a chat turn.",
+        input_schema={
+            "type": "object", "required": ["run", "source", "request", "actions"], "x-nano-internal": True,
+            "properties": {"run": {"type": S}, "source": {"type": S}, "request": {"type": S}, "done": {"type": "boolean"},
+                           "actions": {"type": "array", "items": {"type": "object"}}},
+        },
+    )
+    async def trace_add(ctx: TaskContext, args: dict) -> dict:
+        await asyncio.to_thread(db().trace_add, args["run"], args["source"], args["request"], args["actions"],
+                                bool(args.get("done")))
+        return {}
+
+    @d.operation(
+        "trace_list",
+        description="Recorded chat turns, newest first.",
+        input_schema={"type": "object", "x-nano-internal": True, "properties": {"limit": {"type": "integer"}}},
+    )
+    async def trace_list(ctx: TaskContext, args: dict) -> dict:
+        return {"runs": await asyncio.to_thread(db().trace_list, max(1, min(int(args.get("limit") or 50), KEEP_RUNS)))}
+
+    @d.operation(
+        "trace_get",
+        description="The recorded actions of one chat turn.",
+        input_schema={"type": "object", "required": ["run"], "x-nano-internal": True, "properties": {"run": {"type": S}}},
+    )
+    async def trace_get(ctx: TaskContext, args: dict) -> dict:
+        if (found := await asyncio.to_thread(db().trace_get, args["run"])) is None:
+            raise NotFound(f"no recorded turn {args['run']!r}")
+        return found
 
     return d
 

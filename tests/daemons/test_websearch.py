@@ -209,3 +209,9 @@ def test_extract_handles_entities_and_whitespace():
 def test_settings_reject_unknown_provider():
     with pytest.raises(ValueError):
         Settings({}, env={"NANO_SEARCH_PROVIDERS": "altavista"})
+
+
+def test_sites_are_told_the_contact():
+    assert Settings({}, {}).user_agent == "Mozilla/5.0 (compatible; nano-websearch/0.2)"
+    assert "; nano@example.org)" in Settings({}, {"NANO_WEB_CONTACT": "nano@example.org"}).user_agent
+    assert "\n" not in Settings({}, {"NANO_WEB_CONTACT": "a\nX-Evil: 1"}).user_agent

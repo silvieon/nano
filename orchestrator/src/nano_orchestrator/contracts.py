@@ -1,0 +1,362 @@
+"""What the layers of a job hand to each other.
+
+The planner's ExecutionGraph is typed, validated and repaired before anything
+runs. The same holds between the roles that small models are split into
+(layers.py): every handoff is one of these models (no extra fields), and is
+checked here by code, not by another model. Wherever possible a role points at
+something by its id instead of repeating it, so it cannot misquote it::
+
+    request -> router     -> Route          kinds of work; decides the tools offered
+    job     -> researcher -> ResearchOrder  whether facts are needed, what to search
+    page    -> researcher -> Selection      ids of sentences of that page
+                             Notes          those sentences, verbatim, with their source
+    order   -> writer     -> text           the only free text; checked by code
+    text    -> reviewer   -> Review         one verdict per statement, with the note it rests on
+                             Revision       what the writer has to correct
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class Contract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1] = 1
+
+
+class HandoffCode(StrEnum):
+    OUTPUT_INVALID = "OUTPUT_INVALID"
+    DUPLICATE_ITEM = "DUPLICATE_ITEM"
+    MISSING_QUERY = "MISSING_QUERY"
+    UNKNOWN_ID = "UNKNOWN_ID"
+    MISSING_VERDICT = "MISSING_VERDICT"
+    VERDICT_WITHOUT_NOTE = "VERDICT_WITHOUT_NOTE"
+    # In a Revision.
+    CONTRADICTED = "CONTRADICTED"
+    NUMBER_NOT_IN_NOTES = "NUMBER_NOT_IN_NOTES"
+    NOT_IN_NOTES = "NOT_IN_NOTES"
+    TOO_SHORT = "TOO_SHORT"
+    TOO_LONG = "TOO_LONG"
+    UNUSABLE = "UNUSABLE"
+
+
+class Problem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: HandoffCode
+    message: str
+    item: str = ""
+
+
+class HandoffError(RuntimeError):
+    def __init__(self, role: str, problems: list[Problem]) -> None:
+        super().__init__(f"{role} did not produce a valid handoff: {'; '.join(p.message for p in problems)[:600]}")
+        self.role, self.problems = role, problems
+
+
+Kind = Literal["web", "machine", "files", "make", "schedule", "memory", "device", "website", "talk", "other"]
+
+
+class Route(Contract):
+    kinds: list[Kind] = Field(min_length=1, max_length=3)
+
+
+class ResearchOrder(Contract):
+    needed: bool
+    queries: list[str] = Field(default_factory=list, max_length=3)
+
+
+class Selection(Contract):
+    """Sentences of one page, by id."""
+
+    keep: list[str] = Field(default_factory=list, max_length=8)
+
+
+class Note(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    text: str    # verbatim from the page
+    source: str  # URL
+
+
+class Notes(Contract):
+    notes: list[Note] = Field(default_factory=list)
+
+
+class WritingOrder(Contract):
+    path: str
+    contains: str
+    words_min: int = 0
+    words_max: int = 0
+    notes: list[Note] = Field(default_factory=list)
+
+
+class Statement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    text: str  # as read
+    raw: str   # as it stands in the file
+
+
+Verdict = Literal["supported", "contradicted", "not_in_notes", "no_claim"]
+
+
+class Judgement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str
+    verdict: Verdict
+
+
+class Review(Contract):
+    judgements: dict[str, Judgement]
+
+
+class Revision(Contract):
+    problems: list[Problem]
+
+
+# -- checks ----------------------------------------------------------------------
+
+NO_NOTE = "none"
+
+
+def check_route(route: Route) -> list[Problem]:
+    if len(set(route.kinds)) != len(route.kinds):
+        return [Problem(code=HandoffCode.DUPLICATE_ITEM, message="kinds has duplicates")]
+    return []
+
+
+def check_order(order: ResearchOrder) -> list[Problem]:
+    if order.needed and not any(q.strip() for q in order.queries):
+        return [Problem(code=HandoffCode.MISSING_QUERY, message="needed is true, but there is no query")]
+    return []
+
+
+def check_selection(selection: Selection, ids: Iterable[str]) -> list[Problem]:
+    return [Problem(code=HandoffCode.UNKNOWN_ID, item=i, message=f"{i!r} is not a sentence of the page")
+            for i in sorted(set(selection.keep).difference(ids))]
+
+
+def check_review(review: Review, statements: list[Statement], notes: Iterable[Note]) -> list[Problem]:
+    """Whether the review itself is complete and consistent, whatever it says."""
+    known, out = {n.id for n in notes}, []
+    for s in statements:
+        j = review.judgements.get(s.id)
+        if j is None:
+            out.append(Problem(code=HandoffCode.MISSING_VERDICT, item=s.id, message=f"{s.id} has no verdict"))
+        elif j.note not in known | {NO_NOTE}:
+            out.append(Problem(code=HandoffCode.UNKNOWN_ID, item=s.id, message=f"{s.id} names unknown note {j.note!r}"))
+        elif j.verdict in ("supported", "contradicted") and j.note == NO_NOTE:
+            out.append(Problem(code=HandoffCode.VERDICT_WITHOUT_NOTE, item=s.id,
+                               message=f"{s.id} is {j.verdict!r} but names no note; without one it is 'not_in_notes'"))
+    out += [Problem(code=HandoffCode.UNKNOWN_ID, item=i, message=f"{i!r} is not a statement of the text")
+            for i in review.judgements.keys() - {s.id for s in statements}]
+    return out
+
+
+_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
+_WORDS = {w: str(i) for i, w in enumerate(
+    "two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen".split(), 2)} | {
+    "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "hundred": "100"}
+_WORD_RE = re.compile(rf"\b({'|'.join(_WORDS)})\b", re.I)
+
+
+def numbers(text: str) -> set[str]:
+    found = {n.replace(",", "") for n in _NUMBER_RE.findall(text)}
+    found = {n.rstrip("0").rstrip(".") if "." in n else n for n in found}
+    return found | {_WORDS[w.lower()] for w in _WORD_RE.findall(text)}
+
+
+def findings(review: Review, statements: list[Statement], notes: list[Note]) -> list[Problem]:
+    """What a valid review means for the text. Numbers are compared by code, whatever the reviewer said."""
+    known, text = set().union(*(numbers(n.text) for n in notes)), {n.id: n.text for n in notes}
+    out = []
+    for s in statements:
+        j = review.judgements[s.id]
+        if j.verdict == "contradicted":
+            out.append(Problem(code=HandoffCode.CONTRADICTED, item=s.id,
+                               message=f"{s.text!r} is contradicted by note {j.note}: {text[j.note]!r}"))
+        elif odd := sorted(numbers(s.text) - known):
+            out.append(Problem(code=HandoffCode.NUMBER_NOT_IN_NOTES, item=s.id,
+                               message=f"{s.text!r} has a number that is in no note: {', '.join(odd)}"))
+        elif j.verdict == "not_in_notes":
+            out.append(Problem(code=HandoffCode.NOT_IN_NOTES, item=s.id, message=f"{s.text!r} is in none of the notes"))
+    return out
+
+
+_COUNTS = {"a": 1, "one": 1, "single": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+_PAGES_RE = re.compile(r"\b(\d{1,2}|a|one|single|two|three|four|five)[ -]pages?\b", re.I)
+_WANTED_WORDS_RE = re.compile(r"\b(\d[\d,]{1,5})[ -]words?\b", re.I)
+
+
+def length_wanted(job: str) -> tuple[int, int]:
+    """(least, most) words the request asks for; (0, 0) when it says nothing."""
+    if m := _WANTED_WORDS_RE.search(job):
+        n = int(m[1].replace(",", ""))
+        return int(n * 0.8), int(n * 1.25)
+    if m := _PAGES_RE.search(job):
+        n = int(m[1]) if m[1].isdigit() else _COUNTS[m[1].lower()]
+        return 300 * n, 600 * n
+    return 0, 0
+
+
+def check_length(words: int, order: WritingOrder) -> list[Problem]:
+    if order.words_min and words < order.words_min:
+        return [Problem(code=HandoffCode.TOO_SHORT, message=f"It has {words} words; at least {order.words_min} are asked for. "
+                        "Use more of the notes.")]
+    if order.words_max and words > order.words_max:
+        return [Problem(code=HandoffCode.TOO_LONG, message=f"It has {words} words; at most {order.words_max} are asked for")]
+    return []
+
+
+# -- splitting text --------------------------------------------------------------
+
+_SENTENCE_RE = re.compile(r"(?<=[.!?])[\"')\]]?\s+(?=[A-Z0-9\"'(\\])")
+_COMMAND_RE = re.compile(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?")
+_TEX_SKIP_RE = re.compile(r"\s*(%|\\(begin|end|section|subsection|subsubsection|chapter|title|author|date|maketitle|"
+                          r"documentclass|usepackage|tableofcontents|newpage|label|geometry|vspace|bibitem)\b)")
+_EDGE_RE = re.compile(r'("[^"]+"|\w+)\s*->\s*("[^"]+"|\w+)\s*(?:\[([^\]]*)\])?')
+_NODE_RE = re.compile(r'("[^"]+"|\w+)\s*\[([^\]]*)\]')
+_LABEL_RE = re.compile(r'\blabel\s*=\s*(?:"([^"]*)"|(\w+))')
+PROSE = {"tex", "md", "txt", "html", "rst"}
+REVIEWED = PROSE | {"dot"}
+MAX_STATEMENTS = 40
+
+
+def _plain(raw: str, ext: str) -> str:
+    if ext == "tex":
+        raw = re.sub(r"\\([%&#$_])", r"\1", raw)
+        raw = _COMMAND_RE.sub(" ", raw).replace("{", "").replace("}", "").replace("~", " ").replace("\\", " ")
+    elif ext == "html":
+        raw = re.sub(r"<[^>]+>", " ", raw)
+    else:
+        raw = re.sub(r"^\s*([-*+>]|\d+\.)\s+|[*_`]{1,3}", "", raw)
+    return " ".join(raw.split())
+
+
+def _body(text: str, ext: str) -> str:
+    if ext == "tex" and "\\begin{document}" in text:
+        return text.partition("\\begin{document}")[2].partition("\\end{document}")[0]
+    return text
+
+
+def _label(attributes: str | None) -> str:
+    m = _LABEL_RE.search(attributes or "")
+    return (m[1] or m[2] or "").replace("\\n", " ") if m else ""
+
+
+def statements(path: str, text: str) -> list[Statement]:
+    """The sentences of a document, or the arrows of a diagram, that can be true or false."""
+    ext, found = path.rpartition(".")[2].lower(), []
+    if ext == "dot":
+        names = {n.strip('"'): _label(a) for n, a in _NODE_RE.findall(_EDGE_RE.sub('', text)) if _label(a)}
+        for m in _EDGE_RE.finditer(text):
+            a, b = (names.get(x.strip('"'), x.strip('"')) for x in (m[1], m[2]))
+            label = _label(m[3])
+            found.append((f"{label} goes from {a} to {b}." if label else f"{a} leads to {b}.", m[0]))
+    elif ext in PROSE:
+        for para in re.split(r"\n\s*\n|\n(?=\s*(?:\\item|[-*+]\s|\d+\.\s|#))", _body(text, ext)):
+            lines = [ln for ln in para.splitlines() if ln.strip()
+                     and not (ext == "tex" and _TEX_SKIP_RE.match(ln)) and not (ext == "md" and ln.startswith("#"))]
+            for raw in _SENTENCE_RE.split("\n".join(lines)):
+                plain = _plain(raw, ext)
+                if len(plain.split()) >= 4:
+                    found.append((plain, raw.strip()))
+    return [Statement(id=f"s{i}", text=t, raw=r) for i, (t, r) in enumerate(found[:MAX_STATEMENTS], 1)]
+
+
+def word_count(path: str, text: str) -> int:
+    ext = path.rpartition(".")[2].lower()
+    return len(_plain(_body(text, ext), ext).split())
+
+
+def without(text: str, raw: str) -> str:
+    """``text`` minus one sentence, if it can be cut out cleanly."""
+    if text.count(raw) != 1 or raw.count("{") != raw.count("}") or raw.lstrip().startswith("\\") or "->" in raw:
+        return text
+    before, _, after = text.partition(raw)
+    before = before.rstrip(" ")
+    gap = " " if before[-1:] not in ("", "\n") and after[:1] not in ("", "\n") else ""
+    return before + gap + after.lstrip(" ")
+
+
+def sentences(page: str, limit: int = 9_000) -> dict[str, str]:
+    """The full sentences of a web page, numbered. Menus and captions are not sentences."""
+    out, used = {}, 0
+    seen: set[str] = set()
+    for line in page.splitlines():
+        for s in _SENTENCE_RE.split(re.sub(r"\[\s*\d+\s*\]", "", line)):
+            s = " ".join(s.split())
+            if not 40 <= len(s) <= 500 or s[-1] not in ".!?\"')" or s in seen:
+                continue
+            if used + len(s) > limit:
+                return out
+            seen.add(s)
+            used += len(s)
+            out[f"p{len(out) + 1}"] = s
+    return out
+
+
+# -- the record of what every layer did --------------------------------------------
+
+
+class Job(Contract):
+    """What a sub-agent was given."""
+
+    name: str
+    goal: str
+    files: list[str] = Field(default_factory=list)
+    verify: str = ""
+
+
+class JobResult(Contract):
+    status: Literal["done", "failed", "needs_input", "cancelled", "not_yet"]
+    message: str = ""
+
+
+class Draft(Contract):
+    """A text the writer handed in."""
+
+    path: str
+    words: int
+    text: str
+    statements: list[Statement] = Field(default_factory=list)  # what the reviewer gets to judge
+
+
+class TurnResult(Contract):
+    kind: str
+    message: str = ""
+
+
+Actor = Literal["orchestrator", "agent", "router", "researcher", "writer", "reviewer"]
+ContractName = Literal["Job", "JobResult", "TurnDecision", "RuntimePlan", "TurnResult", "Route", "ResearchOrder",
+                       "Selection", "Notes", "WritingOrder", "Draft", "Review", "Revision"]
+
+
+class Refusal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str
+    message: str
+    item: str = ""
+
+
+class Action(Contract):
+    """One typed object that one layer handed to the next, and whether it was taken (trace.py)."""
+
+    id: str
+    at_unix_ms: int
+    run: str         # the chat turn, or "<plan>/<task>" of a sub-agent
+    actor: Actor
+    agent: str = ""  # the sub-agent's name; empty for the orchestrator's own
+    contract: ContractName
+    status: Literal["accepted", "refused"]
+    payload: dict[str, Any]
+    problems: list[Refusal] = Field(default_factory=list)
+    model: str = ""      # the model that produced it; empty when code did
+    seconds: float = 0
+    plan_id: str = ""    # RuntimePlan: where the runtime has its state

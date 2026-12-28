@@ -7,7 +7,10 @@ which is scripted (agent_planner.py). The internal token is on, as in
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
+import threading
 import time
 import urllib.request
 
@@ -50,6 +53,11 @@ def chat(c: Cluster, text: str) -> list[tuple[str, dict]]:
             elif line.startswith("data: ") and line != "data: [DONE]":
                 events.append((kind, json.loads(line[6:])))
     return events
+
+
+def get(c: Cluster, path: str) -> dict:
+    with urllib.request.urlopen(f"http://127.0.0.1:{c.api.port}{path}", timeout=20) as r:
+        return json.load(r)
 
 
 def tools(events) -> list[str]:
@@ -143,3 +151,79 @@ def test_a_small_model_is_kept_on_track(make_cluster, monkeypatch, tmp_path):
             RuntimeTask(id="m", service="memory", operation="recall", arguments={"category": "procedures"})])), timeout=20))
     assert "RESULT.txt" in json.dumps(out["m"]) and "note.txt" not in json.dumps(
         [e["data"]["commands"] for e in out["m"]["entries"]]), "file names of one job are not advice for the next"
+
+
+SEARCH = '<html><body><div class="result"><a class="result__a" href="{0}/otters">Otters</a></div></body></html>'
+PAGE = "<html><body>" + "".join(f"<p>{s}</p>" for s in (
+    "Welcome to the pages of the otter society of this town.", "Sea otters can stay under water for five minutes at a time.",
+    "Most otters live near clean rivers, lakes and coasts.")) + "</body></html>"
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    """A search engine with one result, and that page."""
+
+    def _send(self, body: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_POST(self):  # noqa: N802
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self._send(SEARCH.format(f"http://{self.headers['Host']}"))
+
+    def do_GET(self):  # noqa: N802
+        self._send(PAGE)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def researched_stack(make_cluster, monkeypatch, tmp_path):
+    """The layers with a scripted model and a small web: (cluster, workspace, address of the site)."""
+    monkeypatch.setenv("NANO_INTERNAL_TOKEN", "internal-test-token")
+    monkeypatch.setenv("NANO_LLM_PROVIDER", "custom")
+    monkeypatch.setenv("NANO_LLM_ADAPTER", "layered_planner:LayeredPlanner")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site) as site:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{site.server_port}"
+        c = make_cluster()
+        c.add_daemon("filesystem", ["-m", "nano_fs"], env={"NANO_FS_ROOTS": f"workspace={ws}"})
+        c.add_daemon("web-search", ["-m", "nano_websearch"], env={"NANO_DDG_URL": url, "NANO_WEB_ALLOW_PRIVATE": "1"})
+        c.add_daemon("memory", ["-m", "nano_memory"])
+        c.runtime_port = free_port()
+        c.add_daemon("agents", ["-m", "nano_agents"], env={"NANO_AGENTS_RUNTIME_ADDR": f"127.0.0.1:{c.runtime_port}"})
+        c.start_runtime()
+        c.start_api()
+        try:
+            yield c, ws, url
+        finally:
+            site.shutdown()
+
+
+def test_facts_come_from_pages_and_are_checked(make_cluster, monkeypatch, tmp_path):
+    with researched_stack(make_cluster, monkeypatch, tmp_path) as (c, ws, url):
+        events = chat(c, "please write a page about otters")
+        runs = get(c, "/v1/activity")["runs"]
+        seen = get(c, f"/v1/activity/{runs[0]['id']}")
+    assert (ws / "otters.md").read_text() == "Sea otters dive for five minutes.", (events, c.logs())
+    assert [d["content"] for k, d in events if k == "message"] == [f"Made and checked: otters.md. Facts from: {url}/otters."]
+
+    # Every layer's typed output is on record, with what was refused and why.
+    assert [r["state"] for r in runs] == ["SUCCEEDED"] and seen["run"]["refused"] == 1
+    story = [(a["actor"], a["contract"], a["status"]) for a in seen["actions"]]
+    assert story == [
+        ("router", "Route", "accepted"), ("orchestrator", "TurnDecision", "accepted"), ("orchestrator", "RuntimePlan", "accepted"),
+        ("agent", "Job", "accepted"), ("researcher", "ResearchOrder", "accepted"),
+        ("researcher", "RuntimePlan", "accepted"), ("researcher", "RuntimePlan", "accepted"),
+        ("researcher", "Selection", "accepted"), ("researcher", "Notes", "accepted"),
+        ("agent", "WritingOrder", "accepted"), ("writer", "Draft", "accepted"), ("reviewer", "Review", "accepted"),
+        ("agent", "Revision", "refused"), ("writer", "Draft", "accepted"), ("reviewer", "Review", "accepted"),
+        ("agent", "TurnDecision", "accepted"), ("agent", "RuntimePlan", "accepted"), ("agent", "TurnDecision", "accepted"),
+        ("agent", "JobResult", "accepted"), ("orchestrator", "TurnResult", "accepted")], story
+    started = [a for a in seen["actions"] if a["contract"] == "RuntimePlan"]
+    assert all(seen["plans"][a["plan_id"]]["state"] == "SUCCEEDED" for a in started)
+    assert [d["contract"] for k, d in events if k == "action"][:3] == ["Route", "TurnDecision", "RuntimePlan"]

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from nano_orchestrator import activity
+from nano_orchestrator import activity, contracts, trace
+from nano_orchestrator.models import TurnDecision
 from nano_orchestrator.usage import Meter, metered
 
 
@@ -52,3 +53,35 @@ def test_agents_are_grouped_with_their_steps():
     assert tex["goal"] == "install TeX" and tex["tokens"] == 90 and tex["updated_unix_ms"] == 14
     assert [s["what"] for s in tex["steps"]] == ["shell.run", "second"] and tex["steps"][0]["errors"] == ["X"]
     assert next(a for a in others if a["name"] == "two")["steps"] == []
+
+
+def test_every_handoff_has_a_place_in_the_record():
+    for name in contracts.ContractName.__args__:
+        assert name in ("TurnDecision", "RuntimePlan") or issubclass(getattr(contracts, name), contracts.Contract), name
+
+
+def test_actions_are_typed_and_bounded():
+    taken: list[contracts.Action] = []
+    t = trace.Tracer("p/a", "agent", taken.append, "tex")
+    t.record(TurnDecision(action="reply", message="done"), model="m", seconds=1.234)
+    t.record("Review", {"raw": "x" * 500_000}, actor="reviewer",
+             problems=[contracts.Problem(code=contracts.HandoffCode.OUTPUT_INVALID, message="not JSON")])
+    t.record("Poem", {})  # no such contract: dropped, and nothing breaks
+    first, second = taken
+    assert (first.actor, first.agent, first.contract, first.status, first.seconds) == ("agent", "tex", "TurnDecision", "accepted", 1.23)
+    assert second.status == "refused" and second.problems[0].code == "OUTPUT_INVALID"
+    assert len(second.model_dump_json()) < trace.MAX_BYTES and "(500000 characters)" in second.payload["raw"]
+    assert trace.read([first.model_dump_json(), '{"id": "x"}', "nonsense"]) == [first]
+    assert [a["id"] for a in activity.ordered([first, second, first])] == [first.id, second.id]
+
+
+def test_runs_are_turns_and_agents_nobody_asked_for_in_a_chat():
+    run = {"task_id": "a", "service": "agents", "operation": "run"}
+    turns = [{"run": r, "source": "chat", "request": r, "created": 1, "updated": u, "done": d}
+             for r, u, d in (("chat-1", 1, 1), ("chat-2", 1, 0), ("chat-3", 1, 0), ("chat-4", 990, 0))]
+    plans = [_plan("p1", {"source": "chat", "chat.turn": "chat-2"}, [run]),
+             _plan("s1", {"source": "schedule", "schedule": "news"}, [run], "SUCCEEDED", at=9000),
+             _plan("x", {"source": "api"}, [{**run, "service": "shell"}])]
+    found = activity.runs(turns, plans, now=1000)
+    assert [(r["id"], r["state"]) for r in found] == [
+        ("s1", "SUCCEEDED"), ("chat-1", "SUCCEEDED"), ("chat-2", "RUNNING"), ("chat-3", "CUT_OFF"), ("chat-4", "RUNNING")]

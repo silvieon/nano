@@ -33,12 +33,13 @@ import grpc
 
 from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 
-from . import approvals, recipes
+from . import approvals, contracts, layers, recipes
 from . import steps as step_planning
 from .catalog import ToolCatalog
 from .llm import LLMClient
 from .models import RuntimePlan, RuntimeTask
 from .runtime_client import PLAN_TERMINAL, _struct, plan_state_name, task_state_name
+from .trace import Tracer, add_plan, on_loop
 from .usage import Meter, metered, usage_plan
 
 MAX_HISTORY_MESSAGES = 16
@@ -79,11 +80,12 @@ class ChatOptions:
     # Asked before every step: what is so right now, and the only tools that make sense next (() for all).
     situation: Callable[[], Awaitable[tuple[str, tuple[str, ...]]]] | None = None
     meter: Meter = field(default_factory=Meter)  # share one between turns to keep a running total
+    trace: Tracer | None = None  # a sub-agent's own; None = this is a turn of the orchestrator, recorded as such
 
 
 @dataclass
 class ChatEvent:
-    """``type``: memory, confirmed, plan, task, confirm, delta, message, error, done."""
+    """``type``: memory, confirmed, plan, task, confirm, delta, message, action, error, done."""
 
     type: str
     data: dict[str, Any]
@@ -430,13 +432,35 @@ async def run_chat(
 ) -> AsyncIterator[ChatEvent]:
     """Run one chat turn, and record the model usage however it ends (also when the client hangs up)."""
     before = options.meter.rows()
-    turn = _run_turn(messages, stub=stub, llm=metered(llm, options.meter), catalog=catalog, options=options,
+    turn_id = f"chat-{uuid.uuid4()}"
+    recorder = None
+    if options.trace is None:
+        request = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+        recorder = _Recorder(stub, catalog, turn_id, options.labels.get("source", "chat"), request)
+        options = replace(options, trace=Tracer(turn_id, "orchestrator", recorder.send))
+    client = metered(llm, options.meter)
+    if client is not llm and hasattr(client, "trace"):
+        client.trace = options.trace
+    turn = _run_turn(messages, stub=stub, llm=client, catalog=catalog, options=options, turn_id=turn_id,
                      event_json=event_json, used_before=before)
+    message, kind = "", "cut_off"
     try:
         async with contextlib.aclosing(turn):
             async for ev in turn:
+                if ev.type == "message":
+                    message = ev.data["content"]
+                elif ev.type == "done":
+                    kind = ev.data["kind"]
+                    if recorder:
+                        options.trace.record(contracts.TurnResult(kind=kind, message=message))
+                for action in recorder.fresh() if recorder else ():
+                    yield ChatEvent("action", action.model_dump(mode="json"))
                 yield ev
     finally:
+        if recorder:
+            if kind == "cut_off":
+                options.trace.record(contracts.TurnResult(kind=kind, message=message))
+            recorder.flush(done=True)
         if rows := options.meter.rows(before):
             source, name = options.labels.get("source", "chat"), options.labels.get("agent", "")
             task = asyncio.create_task(record_usage(stub, usage_plan(rows, source, name)))
@@ -445,6 +469,42 @@ async def run_chat(
 
 
 _recording: set[asyncio.Task] = set()
+FLUSH_S = 2.0
+
+
+class _Recorder:
+    """Keeps the actions of a turn: a batch every few seconds, so that others can follow it."""
+
+    def __init__(self, stub, catalog: Callable[[], Awaitable[ToolCatalog]], run: str, source: str, request: str) -> None:
+        self._stub, self._catalog, self._about = stub, catalog, (run, source, " ".join(request.split())[:300])
+        self._loop = asyncio.get_running_loop()
+        self.send = on_loop(self._loop, self._take)
+        self._new: list[contracts.Action] = []
+        self._unsaved: list[contracts.Action] = []
+        self._timer: asyncio.TimerHandle | None = None
+
+    def _take(self, action: contracts.Action) -> None:
+        self._new.append(action)
+        self._unsaved.append(action)
+        self._timer = self._timer or self._loop.call_later(FLUSH_S, self.flush)
+
+    async def _keep(self, plan: RuntimePlan) -> None:
+        with contextlib.suppress(grpc.aio.AioRpcError):
+            if "memory" in (await self._catalog()).services:
+                await record_usage(self._stub, plan)
+
+    def fresh(self) -> list[contracts.Action]:
+        out, self._new = self._new, []
+        return out
+
+    def flush(self, done: bool = False) -> None:
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+        actions, self._unsaved = self._unsaved, []
+        task = asyncio.create_task(self._keep(add_plan(*self._about, actions, done)))
+        _recording.add(task)
+        task.add_done_callback(_recording.discard)
 
 
 async def record_usage(stub, plan: RuntimePlan) -> None:
@@ -461,6 +521,7 @@ async def _run_turn(
     options: ChatOptions,
     event_json: Callable[[Any], dict[str, Any]],
     used_before: list[dict[str, Any]],
+    turn_id: str,
 ) -> AsyncIterator[ChatEvent]:
     """Run one chat turn and yield its events (always ends with ``done``).
 
@@ -471,7 +532,6 @@ async def _run_turn(
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + options.timeout_s
-    turn_id = f"chat-{uuid.uuid4()}"
     cat = await catalog() if options.use_catalog else None
     last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
     base_labels = {"request": last_user[:200], "source": "chat", "chat.turn": turn_id, **options.labels}
@@ -534,6 +594,7 @@ async def _run_turn(
                   "what": describe_tasks(plan)}
         plan_id, events = await _execute(stub, plan, labels, options, max(deadline - loop.time(), 0.1))
         plan_ids.append(plan_id)
+        options.trace.record(plan, plan_id=plan_id)
         yield ChatEvent("plan", {
             "plan_id": plan_id, **info,
             "tasks": [{"task_id": t.id, "service": t.service, "operation": t.operation,
@@ -591,10 +652,19 @@ async def _run_turn(
     physical_done: set[str] = set()
     nudged: set[str] = set()  # each correction is sent back to the planner at most once per turn
 
+    decision: Any = None
+    taken = 0.0
+
+    def settle(refusal: str = "", code: str = "AGAINST_POLICY") -> None:
+        """Record the current decision, once it is clear whether it is carried out."""
+        options.trace.record(decision, problems=[contracts.Refusal(code=code, message=refusal)] if refusal else [],
+                             model=getattr(llm, "model", ""), seconds=taken)
+
     def nudge(kind: str, note: str | None, step_no: int) -> bool:
         if note is None or kind in nudged:
             return False
         nudged.add(kind)
+        settle(note)
         steps.append({"step": step_no, "rejected": True, "note": note})
         return True
 
@@ -628,20 +698,30 @@ async def _run_turn(
     asks = one_step and options.situation is None and step_planning.only_asks(current)
     if asks:
         options = replace(options, max_steps=min(options.max_steps, step_planning.QUESTION_STEPS // ONE_STEP_FACTOR))
+    kinds: list[str] = []
+    if one_step and options.situation is None and options.max_steps and not steps and layers.wanted(llm):
+        with contextlib.suppress(contracts.HandoffError):  # then every tool stays on offer
+            kinds = list((await asyncio.to_thread(layers.route, llm, history_text, current)).kinds)
+            kinds += ["device"] if intents and "device" not in kinds else []
+    setbacks = 0  # calls that failed or were refused: the sorting may be what is wrong
     seen_calls: set[str] = set()    # since the last step that changed something
     failed_calls: set[str] = set()  # the ones of them that failed
     refused = 0
     for step_no in range(1, options.max_steps * (ONE_STEP_FACTOR if one_step else 1) + 1):
         instructions, offered = options.instructions, step_planning.reading(cat) if asks else cat
+        if kinds and setbacks < 2:
+            offered = layers.routed(offered, kinds)
         if options.situation is not None:
             now, only = await options.situation()
             instructions += f"\n\nRIGHT NOW\n{now}"
             offered = step_planning.narrowed(cat, only) if only and cat is not None else offered
         prompt = agent.build_turn_prompt(messages, memory, steps, offered, history_text, current, just_confirmed,
                                          use_devices, instructions, one_step)
+        started = loop.time()
         try:
             decision, plan, attempts = await asyncio.to_thread(
-                agent.decide_turn, prompt, llm, offered, options.max_repairs)
+                agent.decide_turn, prompt, llm, offered, options.max_repairs, options.trace)
+            taken = loop.time() - started
         except agent.TurnPlanningError as e:
             failures = [{"code": str(f.code), "node_id": f.node_id, "message": f.message} for f in e.failures]
             yield ChatEvent("error", {"code": "PLANNING_FAILED", "message": str(e), "failures": failures})
@@ -660,6 +740,8 @@ async def _run_turn(
         if decision.action != "run" and nudge("gave_up", agent.gave_up_note(decision, cat, steps), step_no):
             continue
 
+        if decision.action != "run":
+            settle()
         if decision.action == "clarify" and one_step and (report := _verified(steps)):
             decision_message = report  # the job is done, whatever it still wonders about
             break
@@ -684,9 +766,11 @@ async def _run_turn(
         agent.resolve_device_arguments(plan, cat, memory, steps, chosen_for)
         gate = agent.physical_gate(plan, cat, confirmed, memory, steps, physical_done)
         if gate.replan_note:
+            settle(gate.replan_note)
             steps.append({"step": step_no, "rejected": True, "note": gate.replan_note})
             continue
         if gate.question:
+            settle()
             yield ChatEvent("confirm", {"devices": gate.pending,
                                         "tasks": [t.model_dump() for t in plan.tasks]})
             async for ev in say(gate.question):
@@ -698,9 +782,11 @@ async def _run_turn(
         approval = approvals.Approval(replan_note=f"Step {repeat.id!r} was already done in this turn; do not repeat it."
                                       ) if repeat else approvals.review(plan, cat, sites, steps)
         if approval.replan_note:
+            settle(approval.replan_note)
             steps.append({"step": step_no, "rejected": True, "note": approval.replan_note})
             continue
         if approval.question:
+            settle()
             yield ChatEvent("confirm", {"sites": approval.pending, "tasks": [t.model_dump() for t in plan.tasks]})
             async for ev in say(approval.question):
                 yield ev
@@ -719,7 +805,9 @@ async def _run_turn(
             # Small models get stuck on one call. Its result will not change, so do not run it again.
             call = json.dumps([[t.service, t.operation, t.arguments] for t in plan.tasks], sort_keys=True)
             if call in seen_calls:
+                settle("The same call has already run, and nothing has changed since.", "REPEATED")
                 refused += 1
+                setbacks += 1
                 if refused > 3:
                     break  # stuck: answer with what there is
                 steps.append({"step": step_no, "rejected": True, "note": (
@@ -729,6 +817,7 @@ async def _run_turn(
                 continue
             changes = {f"{t.service}.{t.operation}" for t in plan.tasks} & step_planning.CHANGES
 
+        settle()
         async for ev in execute(plan, step_no, step=step_no, attempts=attempts):
             yield ev
         if snapshot.state not in PLAN_TERMINAL:
@@ -743,6 +832,7 @@ async def _run_turn(
         if one_step:
             if not succeeded:
                 failed_calls.add(call)
+                setbacks += 1
             elif changes:  # what was seen or failed before may be different now
                 seen_calls.clear()
                 failed_calls.clear()

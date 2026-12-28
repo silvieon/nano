@@ -27,6 +27,8 @@ Custom categories are allowed (lowercase, `[a-z0-9_-]`).
   `{"kind": "printer"}`.
 - `get`, `forget`, `categories`.
 - `confirm` records the user's permission. Only the orchestrator may call it.
+- `trace_add`, `trace_list`, `trace_get`: what each layer did in the last 500 chat turns,
+  behind `GET /v1/activity`. For Nano itself, not for planners.
 - `usage_add`, `usage_report`: the model calls and tokens behind `GET /v1/usage`,
   kept in a table of their own, by day, source, model and sub-agent.
 
