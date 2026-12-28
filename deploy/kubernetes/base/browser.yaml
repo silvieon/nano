@@ -37,12 +37,19 @@ spec:
         app.kubernetes.io/name: nano-browser
         app.kubernetes.io/component: tool-daemon
         nano.dev/daemon: "true"
+        nano.dev/workspace: "true"
     spec:
+      affinity:   # all pods that mount the workspace run on one node (workspace.yaml)
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: { matchLabels: { nano.dev/workspace: "true" } }
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch   # do not walk the whole workspace at every start
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: daemon
@@ -53,7 +60,7 @@ spec:
             - { name: NANO_DAEMON_STATE_DIR, value: /var/lib/nano/state }
             - { name: NANO_HEARTBEAT_INTERVAL, value: "5" }
             - { name: NANO_BROWSER_PROFILE, value: /var/lib/nano/profile }
-            - { name: NANO_BROWSER_DOWNLOADS, value: /var/lib/nano/downloads }
+            - { name: NANO_BROWSER_DOWNLOADS, value: /data/workspace/downloads }
             - { name: NANO_BROWSER_ALLOW_PRIVATE, value: "" }  # CIDRs pages may reach; empty = public internet only
             - { name: HOME, value: /tmp }
           ports:
@@ -75,8 +82,11 @@ spec:
           volumeMounts:
             - { name: state, mountPath: /var/lib/nano }
             - { name: tmp, mountPath: /tmp }
+            - { name: workspace, mountPath: /data/workspace }
             - { name: shm, mountPath: /dev/shm }
       volumes:
+        - name: workspace
+          persistentVolumeClaim: { claimName: nano-workspace }
         - name: tmp
           emptyDir: {}
         - name: shm

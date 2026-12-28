@@ -23,6 +23,7 @@ from google.protobuf import json_format, struct_pb2
 from nano.common.v1 import common_pb2
 from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 from nano.service.v1 import service_pb2
+from nano_rpc import channel
 
 from .catalog import ToolCatalog
 from .models import RuntimePlan
@@ -65,7 +66,7 @@ class RuntimeClient:
         self.address = address.removeprefix("http://")
         self.timeout = timeout
         self.catalog_ttl = catalog_ttl
-        self._channel = grpc.insecure_channel(
+        self._channel = channel(
             self.address,
             options=[
                 ("grpc.keepalive_time_ms", 20_000),

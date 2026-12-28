@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nano-shell-daemon"
+version = "0.1.0"
+description = "Nano shell daemon: terminal commands confined to a Nano-owned space"
+requires-python = ">=3.11"
+dependencies = ["nano-daemon-sdk"]
+
+[project.scripts]
+nano-shell-daemon = "nano_shell.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

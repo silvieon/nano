@@ -5,7 +5,7 @@ JavaScript, keeps cookies and logins in a persistent profile on this machine,
 and keeps tabs open between steps so a plan can look at a page, then follow
 one of its links.
 
-Operations (read-only for now; nothing here clicks, types or submits):
+Operations that only read:
 
     read(url)                     open, render, return text + links, close: the one-shot
     open(url[, tab])              open (or navigate) a tab that stays open
@@ -13,6 +13,20 @@ Operations (read-only for now; nothing here clicks, types or submits):
     screenshot(tab | url)         PNG artifact
     download(url)                 fetch a file with the browser's cookies into the downloads dir
     tabs() / close(tab)
+
+Operations that act, on an element of the latest snapshot. ``site`` must be the
+tab's address: it is what the user gave permission for (see approvals.py in the
+orchestrator), and the tab may have moved on since.
+
+    click(site, tab, element)             links, tabs, menus, "next", ...
+    fill(site, tab, fields[, enter])  text fields, checkboxes, lists
+    submit(site, tab, element, label)     buttons that commit to something; the user approves each one
+
+``click`` refuses buttons that look like they commit to something (a form that
+posts, or a label such as "Buy", "Send", "Delete"), so those cannot be pressed
+without the user seeing them. This is a heuristic: it knows English labels, and
+a site can label a button misleadingly. Passwords and card numbers are never
+typed; sign in with ``nanoctl browser login``.
 
 Everything a page says is **untrusted content**: outputs carry
 ``untrusted_content: true`` and planners must treat it as data, never as
@@ -25,7 +39,9 @@ Configuration (environment):
     NANO_BROWSER_ALLOW_PRIVATE  CIDRs of private/LAN addresses pages may reach (default: none;
                                 public internet only). e.g. "192.168.1.0/24" for a router page.
     NANO_BROWSER_HEADLESS       "0" shows the window (debugging)            1
-    NANO_BROWSER_IDLE_S         close the browser after this long unused    300
+    NANO_BROWSER_IDLE_S         close the browser after this long unused    900
+    NANO_BROWSER_LOGINS         file `nanoctl browser login` leaves cookies in when the daemon runs as
+                                another user; read once, then deleted
     NANO_BROWSER_MAX_TABS       open tabs at most                           8
 
 The private-address rule is enforced on every request a page makes
@@ -35,7 +51,10 @@ The private-address rule is enforced on every request a page makes
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
+import json
+import logging
 import os
 import re
 import socket
@@ -47,17 +66,32 @@ from typing import Any
 from urllib.parse import urlparse
 
 from nano_daemon import InvalidInput, NotFound, PermissionDenied, Result, TaskContext, ToolDaemon, Unavailable
+from nano_daemon.net import is_public, unwrap
+
+log = logging.getLogger("nano_browser")
 
 S, INT, B = "string", "integer", "boolean"
 VERSION = "0.1.0"
 INSTALL_HINT = "install the browser with `python -m playwright install chromium` (nanoctl setup does this)"
 
-# Addresses that are not the public internet.
-_NON_PUBLIC = [ipaddress.ip_network(n) for n in (
-    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-    "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
-    "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "::/128",
-)]
+# The name a person would give an element. The two scripts below must agree on it, because submit
+# compares the label from the snapshot with the element. The value of a field is never part of it.
+_LABEL_JS = r"""
+  const label = (el) => {
+    const tag = el.tagName.toLowerCase(), pressed = ["submit", "button", "reset", "image"].includes(el.type);
+    const field = ["input", "select", "textarea"].includes(tag) && !pressed;
+    const by = (el.getAttribute("aria-labelledby") || "").split(/\s+/).map((id) => document.getElementById(id));
+    const names = by.filter(Boolean).concat(field ? [...(el.labels || [])] : []).map((l) => {
+      const copy = l.cloneNode(true);
+      copy.querySelectorAll("input, select, textarea, button, script, style").forEach((x) => x.remove());
+      return copy.textContent;
+    }).join(" ").trim();
+    const text = el.getAttribute("aria-label") || names || (field ? el.getAttribute("placeholder")
+      : el.innerText || tag === "input" && el.value) || el.getAttribute("title") || el.getAttribute("alt")
+      || el.getAttribute("name") || "";
+    return text.toString().replace(/\s+/g, " ").trim().slice(0, 120);
+  };
+"""
 
 # Collects visible text, links and interactive elements; tags elements with
 # data-nano-ref so later steps can refer to them.
@@ -69,9 +103,7 @@ _SNAPSHOT_JS = r"""
     const s = getComputedStyle(el);
     return s.visibility !== "hidden" && s.display !== "none";
   };
-  const label = (el) => (el.getAttribute("aria-label") || el.innerText || el.value && el.type === "submit" && el.value
-    || el.getAttribute("title") || el.getAttribute("placeholder") || el.getAttribute("name") || el.getAttribute("alt") || "")
-    .toString().replace(/\s+/g, " ").trim().slice(0, 120);
+  LABEL
   const links = [], elements = [];
   let n = 0;
   const sel = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="menuitem"], summary';
@@ -95,7 +127,34 @@ _SNAPSHOT_JS = r"""
   const text = (document.body ? document.body.innerText : "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   return { title: document.title, headings, text, links, elements };
 }
-"""
+""".replace("LABEL", _LABEL_JS)
+
+# What clicking an element would do, as far as its markup tells.
+_INSPECT_JS = r"""
+(el) => {
+  const tag = el.tagName.toLowerCase(), type = (el.getAttribute("type") || "").toLowerCase();
+  const form = el.form || el.closest("form");
+  LABEL
+  const submits = !!form && (tag === "button" ? type !== "button" && type !== "reset"
+    : tag === "input" && (type === "submit" || type === "image"));
+  return { tag, type, label: label(el), seen: (el.innerText || submits && el.value || "").slice(0, 300), submits, posts: !!form && form.method === "post", editable: el.isContentEditable,
+           secret: type === "password" || /^cc-|password|one-time-code/.test(el.getAttribute("autocomplete") || ""),
+           disabled: !!el.disabled };
+}
+""".replace("LABEL", _LABEL_JS)
+
+_COMMITS = re.compile(
+    r"\b(buy|pay|order|purchase|check ?out|subscribe|unsubscribe|delete|remove|erase|send|submit|post|publish|tweet|"
+    r"reply|comment|transfer|withdraw|donate|bid|confirm|sign|accept|agree|approve|book|reserve|cancel|share|invite|"
+    r"authori[sz]e|allow|grant|revoke|deactivate|close account|upgrade|start trial|apply|save|update|merge|deploy)\b",
+    re.I)
+
+
+def site_of(url: str) -> str:
+    u = urlparse(url if "://" in url else "https://" + url)
+    port = u.port if u.port not in (None, {"http": 80, "https": 443}.get(u.scheme)) else None
+    host = u.hostname or ""
+    return f"{u.scheme}://{f'[{host}]' if ':' in host else host}" + (f":{port}" if port else "")
 
 
 def _cidrs(spec: str) -> list[ipaddress._BaseNetwork]:
@@ -136,7 +195,7 @@ class AddressPolicy:
             return None  # let the browser report the DNS failure itself
         reason = None
         for a in addrs:
-            if any(a in n for n in _NON_PUBLIC) and not any(a in n for n in self.allow_private):
+            if not is_public(a) and not any(unwrap(a) in n for n in self.allow_private):
                 reason = (f"{host} is a private/local address ({a}); allow it with "
                           "NANO_BROWSER_ALLOW_PRIVATE (CIDRs)")
                 break
@@ -156,9 +215,10 @@ class Browser:
     """One persistent Chromium context, started on first use and closed when idle."""
 
     def __init__(self, profile: Path, policy: AddressPolicy, *, headless: bool = True,
-                 idle_s: float = 300, max_tabs: int = 8, nav_timeout_s: float = 30) -> None:
+                 idle_s: float = 900, logins: Path | None = None, max_tabs: int = 8, nav_timeout_s: float = 30) -> None:
         self.profile, self.policy, self.headless = profile, policy, headless
         self.idle_s, self.max_tabs, self.nav_timeout_ms = idle_s, max_tabs, int(nav_timeout_s * 1000)
+        self.logins = logins
         self.tabs: dict[str, Tab] = {}
         self._pw = None
         self._ctx = None
@@ -171,6 +231,7 @@ class Browser:
         async with self._lock:
             self._used = time.monotonic()
             if self._ctx is not None:
+                await self._import_logins()
                 return self._ctx
             try:
                 from playwright.async_api import async_playwright
@@ -199,7 +260,27 @@ class Browser:
                 await page.close()
             if self._reaper is None or self._reaper.done():
                 self._reaper = asyncio.create_task(self._reap())
+            await self._import_logins()
             return self._ctx
+
+    async def _import_logins(self) -> None:
+        if self.logins is None or not self.logins.is_file():
+            return
+        try:
+            cookies = json.loads(self.logins.read_text(encoding="utf-8"))
+            self.logins.unlink()
+            await self._ctx.add_cookies(cookies)
+            log.info("imported %d cookies from `nanoctl browser login`", len(cookies))
+        except Exception as e:  # noqa: BLE001 - a bad file must not take the browser down
+            log.warning("could not import logins: %s", type(e).__name__)
+
+    async def adopt(self, page) -> Tab:
+        """Track a page the browser opened itself (a link with target=_blank)."""
+        if len(self.tabs) >= self.max_tabs:
+            await self.close_tab(min(self.tabs.values(), key=lambda t: t.used).id)
+        tab = Tab(uuid.uuid4().hex[:8], page)
+        self.tabs[tab.id] = tab
+        return tab
 
     async def _guard(self, route) -> None:
         reason = await self.policy.problem(route.request.url)
@@ -320,7 +401,8 @@ def build_daemon(*, profile: str | Path | None = None, downloads: str | Path | N
         Path(profile or env.get("NANO_BROWSER_PROFILE") or d.state_dir / "profile"),
         policy,
         headless=headless if headless is not None else env.get("NANO_BROWSER_HEADLESS", "1") != "0",
-        idle_s=float(env.get("NANO_BROWSER_IDLE_S", "300")),
+        idle_s=float(env.get("NANO_BROWSER_IDLE_S", "900")),
+        logins=Path(env["NANO_BROWSER_LOGINS"]) if env.get("NANO_BROWSER_LOGINS") else None,
         max_tabs=int(env.get("NANO_BROWSER_MAX_TABS", "8")),
     )
     downloads_dir = Path(downloads or env.get("NANO_BROWSER_DOWNLOADS") or d.state_dir / "downloads")
@@ -419,6 +501,148 @@ def build_daemon(*, profile: str | Path | None = None, downloads: str | Path | N
         if not own:
             out["tab"] = tab.id
         return Result(out, [await ctx.artifact(path, "image/png")])
+
+    # -- acting on a page ----------------------------------------------------
+
+    site_prop = {"type": S, "description": "address of the tab's page, e.g. https://example.com"}
+    element_prop = {"type": S, "description": "its ref in the latest snapshot, e.g. e12"}
+
+    async def element(tab, site: str, ref: Any):
+        here = site_of(tab.page.url)
+        if site_of(site) != here:
+            raise PermissionDenied(f"the tab is on {here}, not on {site}")
+        if not isinstance(ref, str) or not re.fullmatch(r"e\d+", ref):
+            raise InvalidInput("ref must come from a snapshot of this tab, e.g. e12")
+        found = tab.page.locator(f'[data-nano-ref="{ref}"]')
+        if await found.count() != 1:
+            raise NotFound(f"{ref} is not on the page any more; take a new snapshot")
+        info = await found.evaluate(_INSPECT_JS)
+        if info["disabled"]:
+            raise InvalidInput(f"{ref} ({info['label']!r}) is disabled")
+        return found, info
+
+    async def after(tab, act, what: str, accept: bool = False) -> dict:
+        """Do ``act``, let the page settle, and return what is there now.
+
+        ``accept`` answers "Are you sure?" dialogs with OK; otherwise they are dismissed."""
+        opened: list = []
+        asked: list[str] = []
+
+        async def on_dialog(dialog) -> None:
+            asked.append(dialog.message[:300])
+            await (dialog.accept() if accept else dialog.dismiss())
+
+        def on_popup(page) -> None:
+            opened.append(page)
+
+        tab.page.on("dialog", on_dialog)
+        tab.page.on("popup", on_popup)
+        try:
+            await act()
+            await asyncio.sleep(0.3)  # let a navigation begin
+            for state in ("domcontentloaded", "networkidle"):
+                try:
+                    await tab.page.wait_for_load_state(state, timeout=5000)
+                except Exception:  # noqa: BLE001 - busy pages never go idle
+                    break
+        except Exception as e:  # noqa: BLE001 - covered by an overlay, gone, ...
+            raise Unavailable(f"could not {what}: {str(e).splitlines()[0][:300]}", retryable=False) from e
+        finally:
+            tab.page.remove_listener("popup", on_popup)
+            tab.page.remove_listener("dialog", on_dialog)
+        out = {"tab": tab.id, "did": what}
+        if asked:
+            out["dialog"] = {"text": asked[0], "answered": "OK" if accept else "Cancel"}
+        if opened:
+            tab = await browser.adopt(opened[-1])
+            with contextlib.suppress(Exception):
+                await tab.page.wait_for_load_state("domcontentloaded", timeout=5000)
+            out["tab"], out["note"] = tab.id, "opened in a new tab"
+        for _ in range(3):
+            try:
+                return {**out, **await _snapshot(tab.page, 6000, 150)}
+            except Exception:  # noqa: BLE001 - still navigating
+                await asyncio.sleep(1)
+        return {**out, "url": tab.page.url, "note": "the page is still loading; take a snapshot"}
+
+    @d.operation(
+        "click",
+        description="Click a link, tab, menu or button of an open tab; returns the new snapshot. Buttons that commit "
+                    "to something (order, send, delete, post a form) need submit instead.",
+        input_schema={"type": "object", "required": ["site", "tab", "element"], "x-nano-effects": "external",
+                      "properties": {"site": site_prop, "tab": tab_prop, "element": element_prop,
+                                     "label": {"type": S, "description": "its label, for the user"}}},
+        object_key_argument="site",
+    )
+    async def click(ctx: TaskContext, args: dict) -> dict:
+        tab = browser.tab(args["tab"])
+        async with tab.lock:
+            el, info = await element(tab, args["site"], args["element"])
+            if (info["submits"] and info["posts"]) or (
+                    info["tag"] != "a" and _COMMITS.search(f"{info['label']} {info['seen']}")):
+                raise PermissionDenied(f"{args['element']} ({info['label']!r}) commits to something: use browser.submit "
+                                       f"with label {info['label']!r}")
+            return await after(tab, el.click, f"click {info['label']!r}")
+
+    @d.operation(
+        "fill",
+        description="Fill in fields of an open tab; returns the new snapshot. fields: [{element, value}]: element is the "
+                    "field's ref; value is text, "
+                    "true/false for checkboxes, or the option's text for lists. enter: press Enter in the last one "
+                    "(search boxes).",
+        input_schema={"type": "object", "required": ["site", "tab", "fields"], "x-nano-effects": "external",
+                      "properties": {"site": site_prop, "tab": tab_prop,
+                                     "fields": {"type": "array", "items": {"type": "object"}}, "enter": {"type": B}}},
+        object_key_argument="site",
+    )
+    async def fill(ctx: TaskContext, args: dict) -> dict:
+        fields = args["fields"]
+        if not fields or not all(isinstance(f, dict) and "element" in f and "value" in f for f in fields):
+            raise InvalidInput("fields must be a list of {element, value}")
+        tab = browser.tab(args["tab"])
+        async with tab.lock:
+            found = []
+            for f in fields:  # check all of them before touching any
+                el, info = await element(tab, args["site"], f["element"])
+                if info["secret"]:
+                    raise PermissionDenied("Nano does not type passwords, codes or card numbers. For a login, the "
+                                           "user runs `nanoctl browser login <site>`")
+                if info["tag"] not in ("input", "textarea", "select") and not info["editable"]:
+                    raise InvalidInput(f"{f['element']} is a {info['tag']}, not a field")
+                found.append((el, info, f["value"]))
+            last, last_info, _ = found[-1]
+            if args.get("enter") and last_info["posts"]:
+                raise PermissionDenied("Enter would post this form: press its button with browser.submit")
+
+            async def act() -> None:
+                for el, info, value in found:
+                    if info["tag"] == "select":
+                        await el.select_option(label=str(value))
+                    elif info["type"] in ("checkbox", "radio"):
+                        await el.set_checked(value is True or str(value).lower() in ("true", "on", "yes", "1"))
+                    else:
+                        await el.fill(str(value))
+                if args.get("enter"):
+                    await last.press("Enter")
+
+            return await after(tab, act, f"fill {len(found)} field(s)")
+
+    @d.operation(
+        "submit",
+        description="Press a button that commits to something: place an order, send, post, delete, save a form. The "
+                    "user approves each one. label: exactly the button's label in the snapshot.",
+        input_schema={"type": "object", "required": ["site", "tab", "element", "label"],
+                      "x-nano-effects": "consequential",
+                      "properties": {"site": site_prop, "tab": tab_prop, "element": element_prop, "label": {"type": S}}},
+        object_key_argument="site",
+    )
+    async def submit(ctx: TaskContext, args: dict) -> dict:
+        tab = browser.tab(args["tab"])
+        async with tab.lock:
+            el, info = await element(tab, args["site"], args["element"])
+            if " ".join(args["label"].split()).lower() != info["label"].lower():
+                raise InvalidInput(f"{args['element']} is labelled {info['label']!r}, not {args['label']!r}")
+            return await after(tab, el.click, f"press {info['label']!r}", accept=True)
 
     @d.operation(
         "download",

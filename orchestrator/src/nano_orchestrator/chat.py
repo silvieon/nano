@@ -21,25 +21,32 @@ body, streamed as native SSE, or streamed as OpenAI ``chat.completion.chunk``s.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import grpc
 
 from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 
+from . import approvals, recipes
+from . import steps as step_planning
 from .catalog import ToolCatalog
 from .llm import LLMClient
-from .models import RuntimePlan
+from .models import RuntimePlan, RuntimeTask
 from .runtime_client import PLAN_TERMINAL, _struct, plan_state_name, task_state_name
+from .usage import Meter, metered, usage_plan
 
 MAX_HISTORY_MESSAGES = 16
 MAX_HISTORY_CHARS = 12_000
 MAX_OUTPUT_CHARS_PER_TASK = 8_000
 MAX_RESULTS_CHARS = 30_000
+MAX_ARGUMENT_CHARS = 1_500
+ONE_STEP_FACTOR = 2  # steps of one call get further with a larger budget
 
 REPLY_SYSTEM_PROMPT = (
     "You are Nano, an assistant that gets work done by running tools. "
@@ -68,6 +75,10 @@ class ChatOptions:
     max_steps: int = 6
     labels: dict[str, str] = field(default_factory=dict)
     max_concurrency: int = 0
+    instructions: str = ""  # extra policy for the planner (sub-agents)
+    # Asked before every step: what is so right now, and the only tools that make sense next (() for all).
+    situation: Callable[[], Awaitable[tuple[str, tuple[str, ...]]]] | None = None
+    meter: Meter = field(default_factory=Meter)  # share one between turns to keep a running total
 
 
 @dataclass
@@ -170,18 +181,21 @@ def _clip(value: Any, limit: int) -> Any:
     return text[:limit] + f"… [truncated, {len(text)} chars total]"
 
 
-def task_results(snapshot: runtime_pb2.PlanSnapshot | None) -> list[dict[str, Any]]:
+def task_results(snapshot: runtime_pb2.PlanSnapshot | None, plan: RuntimePlan | None = None) -> list[dict[str, Any]]:
     from google.protobuf import json_format
 
     if snapshot is None:
         return []
     results = []
+    arguments = {t.id: t.arguments for t in plan.tasks} if plan else {}
     for t in snapshot.tasks:
         item: dict[str, Any] = {
             "task": t.task_id,
             "tool": f"{t.service}.{t.operation}",
             "state": task_state_name(t.state),
         }
+        if arguments.get(t.task_id):
+            item["arguments"] = _clip(arguments[t.task_id], MAX_ARGUMENT_CHARS * (4 if t.operation == "write" else 1))
         if t.HasField("output"):
             item["output"] = _clip(json_format.MessageToDict(t.output), MAX_OUTPUT_CHARS_PER_TASK)
         if t.HasField("error") and (t.error.code or t.error.message):
@@ -191,7 +205,7 @@ def task_results(snapshot: runtime_pb2.PlanSnapshot | None) -> list[dict[str, An
 
 
 def reply_messages(
-    messages: list[dict[str, str]], results: list[dict[str, Any]], plan_state: str | None
+    messages: list[dict[str, str]], results: list[dict[str, Any]], plan_state: str | None, in_question: bool = False
 ) -> list[dict[str, str]]:
     system = [m for m in messages if m["role"] == "system"]
     convo = _recent([m for m in messages if m["role"] != "system"])
@@ -200,6 +214,10 @@ def reply_messages(
     data = json.dumps({"plan_state": plan_state, "tasks": results}, ensure_ascii=False, indent=1)
     if len(data) > MAX_RESULTS_CHARS:
         data = data[:MAX_RESULTS_CHARS] + "\n… [results truncated]"
+    if in_question and convo:  # the chat templates of some small models lose a system message at the end
+        question = {**convo[-1], "content": f"{convo[-1]['content']}\n\nTASK RESULTS (Nano has already run these)\n{data}"
+                                            "\n\nAnswer the question above from these results, briefly."}
+        return [{"role": "system", "content": REPLY_SYSTEM_PROMPT}, *system, *convo[:-1], question]
     return [
         {"role": "system", "content": REPLY_SYSTEM_PROMPT},
         *system,
@@ -378,21 +396,27 @@ async def _execute(
     return plan_id, _follow(stub, plan_id, timeout_s)
 
 
-async def _run_quiet(stub, plan: RuntimePlan, labels: dict[str, str], timeout_s: float) -> dict[str, Any]:
-    """Run a small internal plan (memory lookups) and return task outputs by id."""
-    from google.protobuf import json_format
-
+async def run_plan(stub, plan: RuntimePlan, labels: dict[str, str], timeout_s: float) -> runtime_pb2.PlanSnapshot:
+    """Run a plan and return its snapshot once it finishes (or time is up)."""
     plan_id = str(uuid.uuid4())
     await stub.SubmitPlan(_submit_request(plan, plan_id, labels, 0), timeout=15, wait_for_ready=True)
     async for _ in _follow(stub, plan_id, timeout_s):
         pass
-    snap = await stub.GetPlan(runtime_pb2.GetPlanRequest(plan_id=plan_id), timeout=10)
+    return await stub.GetPlan(runtime_pb2.GetPlanRequest(plan_id=plan_id), timeout=10)
+
+
+async def _run_quiet(stub, plan: RuntimePlan, labels: dict[str, str], timeout_s: float) -> dict[str, Any]:
+    """Run a small internal plan (memory lookups) and return task outputs by id."""
+    from google.protobuf import json_format
+
+    snap = await run_plan(stub, plan, labels, timeout_s)
     return {t.task_id: json_format.MessageToDict(t.output) if t.HasField("output") else None for t in snap.tasks}
 
 
 def _history_text(messages: list[dict[str, str]]) -> tuple[str, str]:
     *history, last = _recent([m for m in messages if m["role"] != "system"])
-    return "\n".join(f"{m['role']}: {m['content']}" for m in history), last["content"]
+    text = "\n".join(f"{m['role']}: {m['content']}" for m in history)
+    return approvals.SEALED_RE.sub("", text), last["content"]  # long, and of no use to the planner
 
 
 async def run_chat(
@@ -403,6 +427,40 @@ async def run_chat(
     catalog: Callable[[], Awaitable[ToolCatalog]],
     options: ChatOptions,
     event_json: Callable[[Any], dict[str, Any]],
+) -> AsyncIterator[ChatEvent]:
+    """Run one chat turn, and record the model usage however it ends (also when the client hangs up)."""
+    before = options.meter.rows()
+    turn = _run_turn(messages, stub=stub, llm=metered(llm, options.meter), catalog=catalog, options=options,
+                     event_json=event_json, used_before=before)
+    try:
+        async with contextlib.aclosing(turn):
+            async for ev in turn:
+                yield ev
+    finally:
+        if rows := options.meter.rows(before):
+            source, name = options.labels.get("source", "chat"), options.labels.get("agent", "")
+            task = asyncio.create_task(record_usage(stub, usage_plan(rows, source, name)))
+            _recording.add(task)
+            task.add_done_callback(_recording.discard)
+
+
+_recording: set[asyncio.Task] = set()
+
+
+async def record_usage(stub, plan: RuntimePlan) -> None:
+    with contextlib.suppress(grpc.aio.AioRpcError):  # bookkeeping must not break a turn
+        await stub.SubmitPlan(_submit_request(plan, str(uuid.uuid4()), {"source": "usage"}, 0), timeout=10)
+
+
+async def _run_turn(
+    messages: list[dict[str, str]],
+    *,
+    stub: runtime_pb2_grpc.RuntimeServiceStub,
+    llm: LLMClient,
+    catalog: Callable[[], Awaitable[ToolCatalog]],
+    options: ChatOptions,
+    event_json: Callable[[Any], dict[str, Any]],
+    used_before: list[dict[str, Any]],
 ) -> AsyncIterator[ChatEvent]:
     """Run one chat turn and yield its events (always ends with ``done``).
 
@@ -435,7 +493,18 @@ async def run_chat(
     confirmed = memory.confirmed_uris()
     pending = agent.pending_confirmation(messages)
     just_confirmed: list[str] = []
-    if pending and agent.is_affirmative(last_user):
+    sites = set(memory.sites)
+    approved: RuntimePlan | None = None  # exactly the steps the user said yes to
+    if sealed := next((p for p in pending if p.startswith(approvals.PREFIX)), None):
+        opened = approvals.unseal(sealed) if approvals.is_plain_yes(last_user) else None
+        if opened is not None:
+            approved, new_sites = opened
+            sites |= set(new_sites)
+            mark = agent.confirm_plan(memory, [], new_sites)
+            if mark is not None:
+                await _run_quiet(stub, mark, {**base_labels, "source": "chat.memory"}, 15)
+            yield ChatEvent("confirmed", {"sites": new_sites})
+    elif pending and agent.is_affirmative(last_user):
         just_confirmed = pending
         confirmed |= set(pending)
         mark = agent.confirm_plan(memory, pending)
@@ -456,8 +525,24 @@ async def run_chat(
         return ChatEvent("done", {
             "id": turn_id, "kind": kind, "plan_id": plan_ids[-1] if plan_ids else None, "plan_ids": plan_ids,
             "plan_state": plan_state, "tasks": tasks_summary(snapshot), "steps": len(steps),
-            "error": None, **extra,
+            "error": None, "usage": options.meter.totals(used_before), **extra,
         })
+
+    async def execute(plan: RuntimePlan, label: int | str, /, **info: Any) -> AsyncIterator[ChatEvent]:
+        nonlocal snapshot, plan_state
+        labels = {**base_labels, "chat.step": str(label), "tokens": str(_tokens(options.meter)),
+                  "what": describe_tasks(plan)}
+        plan_id, events = await _execute(stub, plan, labels, options, max(deadline - loop.time(), 0.1))
+        plan_ids.append(plan_id)
+        yield ChatEvent("plan", {
+            "plan_id": plan_id, **info,
+            "tasks": [{"task_id": t.id, "service": t.service, "operation": t.operation,
+                       "depends_on": t.depends_on, "arguments": t.arguments} for t in plan.tasks],
+        })
+        async for ev in events:
+            yield ChatEvent("task", event_json(ev))
+        snapshot = await stub.GetPlan(runtime_pb2.GetPlanRequest(plan_id=plan_id), timeout=10)
+        plan_state = plan_state_name(snapshot.state)
 
     async def say(text: str) -> AsyncIterator[ChatEvent]:
         yield ChatEvent("delta", {"content": text})
@@ -465,19 +550,8 @@ async def run_chat(
 
     # 3. Discover before asking: the message needs a device nothing in memory can serve.
     if intents and agent.can_discover(cat) and not any(agent.devices_for(memory, i) for i in intents):
-        plan = agent.discovery_plan(cat)
-        plan_id, events = await _execute(stub, plan, {**base_labels, "chat.step": "discover"}, options,
-                                         max(deadline - loop.time(), 0.1))
-        plan_ids.append(plan_id)
-        yield ChatEvent("plan", {
-            "plan_id": plan_id, "step": 0, "attempts": 0, "auto": "discover",
-            "tasks": [{"task_id": t.id, "service": t.service, "operation": t.operation,
-                       "depends_on": t.depends_on} for t in plan.tasks],
-        })
-        async for ev in events:
-            yield ChatEvent("task", event_json(ev))
-        snapshot = await stub.GetPlan(runtime_pb2.GetPlanRequest(plan_id=plan_id), timeout=10)
-        plan_state = plan_state_name(snapshot.state)
+        async for ev in execute(agent.discovery_plan(cat), "discover", step=0, attempts=0, auto="discover"):
+            yield ev
         steps.append({"step": 0, "auto": "no known device can do this, so Nano discovered the network first",
                       "plan_state": plan_state, "tasks": task_results(snapshot)})
 
@@ -524,12 +598,50 @@ async def run_chat(
         steps.append({"step": step_no, "rejected": True, "note": note})
         return True
 
-    for step_no in range(1, options.max_steps + 1):
-        prompt = agent.build_turn_prompt(messages, memory, steps, cat, history_text, current, just_confirmed,
-                                         use_devices)
+    if approved is not None and cat is not None and not cat.validate_nodes(approved.tasks):
+        async for ev in execute(approved, "approved", step=0, attempts=0, auto="approved"):
+            yield ev
+        steps.append({"step": 0, "auto": "the user approved exactly these steps, so Nano ran them",
+                      "plan_state": plan_state, "tasks": task_results(snapshot)})
+        physical_done |= {agent.physical_signature(t) for t in approved.tasks}
+
+    one_step = cat is not None and step_planning.wanted(llm)
+    # A file that takes a program to make is a job for a sub-agent. Small models tend to describe it instead.
+    make = recipes.files_to_make(current) if one_step and cat.operation("agents", "run") else []
+    if make and not steps:
+        job = cat.extend_timeouts(RuntimePlan(tasks=[RuntimeTask(id="job", service="agents", operation="run", arguments={
+            "name": make[0].rpartition(".")[2].lower(), "goal": current[:4000], "files": make})]))
+        async for ev in execute(job, "job", step=0, attempts=0, auto="job"):
+            yield ev
+        if snapshot.state in PLAN_TERMINAL:
+            steps.append({"step": 0, "auto": "making a file takes a program, so Nano gave the job to a sub-agent",
+                          "plan_state": plan_state, "tasks": task_results(snapshot)})
+        else:
+            async for ev in say(_still_running(plan_ids[-1])):
+                yield ev
+            yield done("running")
+            return
+        finished = _job_failed(steps[-1]) or ("" if intents or _wants_more(current) else _verified(steps))
+        if finished:
+            decision_message = finished
+            options = replace(options, max_steps=0)
+    asks = one_step and options.situation is None and step_planning.only_asks(current)
+    if asks:
+        options = replace(options, max_steps=min(options.max_steps, step_planning.QUESTION_STEPS // ONE_STEP_FACTOR))
+    seen_calls: set[str] = set()    # since the last step that changed something
+    failed_calls: set[str] = set()  # the ones of them that failed
+    refused = 0
+    for step_no in range(1, options.max_steps * (ONE_STEP_FACTOR if one_step else 1) + 1):
+        instructions, offered = options.instructions, step_planning.reading(cat) if asks else cat
+        if options.situation is not None:
+            now, only = await options.situation()
+            instructions += f"\n\nRIGHT NOW\n{now}"
+            offered = step_planning.narrowed(cat, only) if only and cat is not None else offered
+        prompt = agent.build_turn_prompt(messages, memory, steps, offered, history_text, current, just_confirmed,
+                                         use_devices, instructions, one_step)
         try:
             decision, plan, attempts = await asyncio.to_thread(
-                agent.decide_turn, prompt, llm, cat, options.max_repairs)
+                agent.decide_turn, prompt, llm, offered, options.max_repairs)
         except agent.TurnPlanningError as e:
             failures = [{"code": str(f.code), "node_id": f.node_id, "message": f.message} for f in e.failures]
             yield ChatEvent("error", {"code": "PLANNING_FAILED", "message": str(e), "failures": failures})
@@ -545,18 +657,27 @@ async def run_chat(
             continue
         if decision.action == "reply" and nudge("url", agent.unread_url_note(current, steps), step_no):
             continue
+        if decision.action != "run" and nudge("gave_up", agent.gave_up_note(decision, cat, steps), step_no):
+            continue
+
+        if decision.action == "clarify" and one_step and (report := _verified(steps)):
+            decision_message = report  # the job is done, whatever it still wonders about
+            break
 
         if decision.action == "clarify":
             text = decision.message.strip() or "Could you tell me a bit more about what you want?"
             if decision.options:
                 text += "\n" + "\n".join(f"- {o}" for o in decision.options)
+            text = approvals.without_markers(text)
             async for ev in say(text):
                 yield ev
             yield done("clarify", options=decision.options)
             return
 
         if decision.action == "reply":
-            decision_message = decision.message.strip()
+            decision_message = approvals.without_markers(decision.message).strip()
+            if one_step and (report := _verified(steps)):
+                decision_message = report  # not "as an AI I cannot create files"
             break
 
         assert plan is not None
@@ -572,30 +693,66 @@ async def run_chat(
                 yield ev
             yield done("confirm", pending_confirmation=gate.pending)
             return
+        repeat = next((t for t in plan.tasks if cat is not None and (op := cat.operation(t.service, t.operation))
+                       and op.effects == "consequential" and agent.physical_signature(t) in physical_done), None)
+        approval = approvals.Approval(replan_note=f"Step {repeat.id!r} was already done in this turn; do not repeat it."
+                                      ) if repeat else approvals.review(plan, cat, sites, steps)
+        if approval.replan_note:
+            steps.append({"step": step_no, "rejected": True, "note": approval.replan_note})
+            continue
+        if approval.question:
+            yield ChatEvent("confirm", {"sites": approval.pending, "tasks": [t.model_dump() for t in plan.tasks]})
+            async for ev in say(approval.question):
+                yield ev
+            yield done("confirm", pending_confirmation=approval.pending)
+            return
 
-        remaining = deadline - loop.time()
-        plan_id, events = await _execute(stub, plan, {**base_labels, "chat.step": str(step_no)}, options,
-                                         max(remaining, 0.1))
-        plan_ids.append(plan_id)
-        yield ChatEvent("plan", {
-            "plan_id": plan_id, "step": step_no, "attempts": attempts,
-            "tasks": [{"task_id": t.id, "service": t.service, "operation": t.operation,
-                       "depends_on": t.depends_on} for t in plan.tasks],
-        })
-        async for ev in events:
-            yield ChatEvent("task", event_json(ev))
-        snapshot = await stub.GetPlan(runtime_pb2.GetPlanRequest(plan_id=plan_id), timeout=10)
-        plan_state = plan_state_name(snapshot.state)
+        if one_step:
+            for t in plan.tasks:
+                if (t.service, t.operation) == ("agents", "run"):  # it sees nothing else of this conversation
+                    t.arguments.setdefault("context", f"What the user asked for, in their words: {current[:3000]}")
+            if any((t.service, t.operation) == ("agents", "run") for t in plan.tasks) and _verified(steps):
+                if nudge("job_done", "The sub-agent has finished that job, and its files were checked. Do what is "
+                                     "left of the request, if anything, or reply.", step_no):
+                    continue
+                break
+            # Small models get stuck on one call. Its result will not change, so do not run it again.
+            call = json.dumps([[t.service, t.operation, t.arguments] for t in plan.tasks], sort_keys=True)
+            if call in seen_calls:
+                refused += 1
+                if refused > 3:
+                    break  # stuck: answer with what there is
+                steps.append({"step": step_no, "rejected": True, "note": (
+                    "This call failed before and would fail again. Do something different." if call in failed_calls
+                    else "This call has just run; its result is above. Do the next thing, or reply."),
+                    "tasks": [], "call": f"{plan.tasks[0].service}.{plan.tasks[0].operation}"})
+                continue
+            changes = {f"{t.service}.{t.operation}" for t in plan.tasks} & step_planning.CHANGES
+
+        async for ev in execute(plan, step_no, step=step_no, attempts=attempts):
+            yield ev
         if snapshot.state not in PLAN_TERMINAL:
-            text = (f"This is taking a while, so I've left it running in the background (plan {plan_id}). "
-                    f"Ask me again later, or follow it at /v1/plans/{plan_id}/events.")
-            async for ev in say(text):
+            async for ev in say(_still_running(plan_ids[-1])):
                 yield ev
             yield done("running")
             return
-        steps.append({"step": step_no, "plan_state": plan_state, "tasks": task_results(snapshot)})
+        _count_tools(options.meter, snapshot)
+        steps.append({"step": step_no, "plan_state": plan_state, "tasks": task_results(snapshot, plan)})
         succeeded = {t.task_id for t in snapshot.tasks if task_state_name(t.state) == "SUCCEEDED"}
         physical_done |= {agent.physical_signature(t) for t in plan.tasks if t.id in succeeded}
+        if one_step:
+            if not succeeded:
+                failed_calls.add(call)
+            elif changes:  # what was seen or failed before may be different now
+                seen_calls.clear()
+                failed_calls.clear()
+            seen_calls.add(call)
+            if (failed := _job_failed(steps[-1])):
+                decision_message = failed  # a small model would now try things at random
+                break
+            if (report := _verified(steps)) and not intents and not _wants_more(current):
+                decision_message = report  # small models go on "improving" what is finished
+                break
         if not multi_step or loop.time() >= deadline:
             break
 
@@ -613,7 +770,7 @@ async def run_chat(
             chunks.append(note)
             yield ChatEvent("delta", {"content": note})
     elif steps and hasattr(llm, "chat"):
-        convo = reply_messages(messages, results, _overall_state(steps))
+        convo = reply_messages(messages, results, _overall_state(steps), one_step)
         try:
             async for piece in _thread_iter(lambda: llm.chat(convo, stream=True)):
                 chunks.append(piece)
@@ -649,8 +806,61 @@ async def run_chat(
     if note:
         chunks.append(note)
         yield ChatEvent("delta", {"content": note})
-    yield ChatEvent("message", {"role": "assistant", "content": "".join(chunks)})
+    yield ChatEvent("message", {"role": "assistant", "content": approvals.without_markers("".join(chunks))})
     yield done("reply")
+
+
+def describe_tasks(plan: RuntimePlan) -> str:
+    """One line on what a plan does, for people watching: ``shell.run: tlmgr install tikz-cd``."""
+    parts = []
+    for t in plan.tasks:
+        first = next((v for v in t.arguments.values() if isinstance(v, str) and v.strip()), "")
+        parts.append(f"{t.service}.{t.operation}" + (f": {' '.join(first.split())}" if first else ""))
+    text = "; ".join(p if len(p) <= 160 else p[:159] + "…" for p in parts)
+    return text if len(text) <= 400 else text[:399] + "…"
+
+
+def _tokens(meter: Meter) -> int:
+    t = meter.totals()
+    return t["input_tokens"] + t["output_tokens"]
+
+
+def _count_tools(meter: Meter, snapshot: runtime_pb2.PlanSnapshot) -> None:
+    """Tools that call a model themselves (codegen) report it in their output."""
+    for t in snapshot.tasks:
+        used = t.output.fields["usage"].struct_value.fields if (
+            t.service == "codegen" and t.HasField("output") and "usage" in t.output.fields) else None
+        if used:
+            meter.add(used["model"].string_value, {k: int(used[k].number_value) for k in (
+                "prompt_tokens", "completion_tokens") if k in used}, used["seconds"].number_value)
+
+
+_SEVERAL_RE = re.compile(r"\b(and|then|also|both|afterwards)\b|;", re.I)
+# "... and save it as otters.pdf" names the result of the same job.
+_SAVE_AS_RE = re.compile(r"\b(and|then)\s+(then\s+)?(save|store|name|call|export|compile|render|convert|turn)\s+"
+                         r"(it|this|that|the\s+\w+)\s+((as|to|into|in)\s+)?[\"'`]?[\w./\\-]*\.\w+", re.I)
+
+
+def _wants_more(message: str) -> bool:
+    """Whether the message may ask for something beyond the one file it names."""
+    return bool(_SEVERAL_RE.search(_SAVE_AS_RE.sub("", message)))
+
+
+def _still_running(plan_id: str) -> str:
+    return (f"This is taking a while, so I've left it running in the background (plan {plan_id}). "
+            f"Ask me again later, or follow it at /v1/plans/{plan_id}/events.")
+
+
+def _job_failed(step: dict[str, Any]) -> str:
+    return next((f"I could not finish this: {(t.get('error') or {}).get('message', 'the sub-agent failed')}"
+                 for t in step.get("tasks", []) if t.get("tool") == "agents.run" and t.get("state") == "FAILED"), "")
+
+
+def _verified(steps: list[dict[str, Any]]) -> str:
+    """The report of a sub-agent that has done its job in this turn, as shown by a check rather than by its word."""
+    return next((str(t["output"].get("report") or "Done.") for s in reversed(steps) for t in s.get("tasks", [])
+                 if t.get("tool") == "agents.run" and isinstance(t.get("output"), dict)
+                 and t["output"].get("verified")), "")
 
 
 def _overall_state(steps: list[dict[str, Any]]) -> str | None:

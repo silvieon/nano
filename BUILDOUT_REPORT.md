@@ -10,7 +10,7 @@ tool daemons and Kubernetes deployment described in the README.
 |---|---|---|
 | End-to-end path | request → plan → **simulated** scheduler trace | request → plan → **nano-runtime** → gRPC → tool daemons (processes or k8s pods) |
 | Tool daemons | none (echo reference did not compile) | filesystem, web-search, document, codegen, pronsole (+ Rust echo) |
-| Python tests | 56 passed, 16 xfailed | **288 passed**, 2 skipped, 11 xfailed |
+| Python tests | 56 passed, 16 xfailed | **360 passed**, 2 skipped, 11 xfailed |
 | Rust tests | 0 | **30** |
 | Scheduler overhead per dependency level | ~31 ms (polling) | ~0.06 ms (event-driven) |
 | Orchestrator blocked on execution | yes (subprocess per run) | no: `SubmitPlan` returns in ~30 ms; execution is durable and detached |
@@ -377,6 +377,117 @@ Goal: Nano as the only thing an agent PC runs, reachable from the whole LAN.
   - The structural mistakes are now caught. The judgment mistakes need a
     stronger planner model.
 
+## Part 7: Terminal commands, sub-agents, and a harness Nano cannot change
+
+- **`daemons/shell` (:50068).** Commands without admin rights, confined to the
+  space (`.nano-space`) and the workspace: a low-integrity token and job object
+  on Windows, bubblewrap on Linux, the container itself on Docker/Kubernetes. The
+  daemon tries to break out before the first command and fails closed.
+- **`daemons/agents` (:50069).** Sub-agents that research, install, do and verify
+  a job, then remember the commands that worked. Durable objects keyed by name:
+  on Kubernetes they spread over replicas.
+- **Internal token.** Runtime, daemons, API and CLI authenticate to each other,
+  because commands can reach loopback. For the same reason `nanoctl` now
+  generates an API token when none is set.
+- **`nanoctl server install` (at boot)** copies the harness to an admin-owned
+  directory and runs it from there with a filtered environment.
+- **Fixed on the way:**
+  - The browser and web-search address guards let IPv6 forms of private
+    addresses (`::ffff:127.0.0.1`, NAT64) or `100.64.0.0/10` through.
+  - A web page could reach a tokenless API through DNS rebinding.
+  - There was no `.dockerignore`, so `.env` was sent to the Docker daemon as
+    build context (not into images).
+- **Checked live on Windows.** With the machine's TeX hidden, TinyTeX was
+  downloaded, installed into the space and used to compile a PDF, and `tlmgr`
+  installed another package, all through the sandboxed shell. A self-contained
+  copy of the harness ran the whole stack without the checkout.
+- **Live with mistral 7B: not good enough.** It delegated the LaTeX job to a
+  sub-agent as intended, but the sub-agent never installed TeX (it invented
+  arguments and at one point asked for a printer's address). The commands above
+  were scripted, not planned by a model. Ollama's default 4096-token
+  context also cut off the prompt; 16384 fixed that, not the planning.
+  (Part 9 makes this work.)
+- **Not run here:**
+  - An elevated `server install`: the copy, the task definition and the
+    checks are tested, but not the permissions on the final directory.
+  - Linux (bubblewrap, systemd), Docker and Kubernetes.
+- **Known limits.** On Windows, commands can read whatever the user can read and
+  use the network, so a hijacked command could leak files. (Part 8 gives the
+  installed service a user of its own and Kubernetes a shared workspace.)
+
+## Part 8: Own user, console, usage, scheduled tasks, acting on websites
+
+- **Own user by default.** An at-boot `server install` creates the user `nano`,
+  which nobody can sign in as, and keeps its data in `C:\ProgramData\Nano` or
+  `/var/lib/nano`. `--as-me` restores the old behaviour, `uninstall --purge`
+  removes everything. Accounts and directories that are not Nano's are refused.
+- **Web console** rewritten: chat, sub-agent tracker (steps, tokens, stop, report),
+  scheduled tasks, usage (chart and tables), tools and plans. Strict CSP; text
+  from tools and models is never parsed as HTML.
+- **Usage.** Every model call of chat, sub-agents and codegen is counted, stored by
+  the memory daemon and served by `GET /v1/usage`.
+- **`daemons/schedule` (:50071).** Runs a goal once, at intervals or by cron, through a
+  sub-agent.
+- **Browser `click`, `fill`, `submit`.** Permission once per site, and a separate "yes"
+  for each submit. The approved steps travel in a signed marker, so what runs is
+  what was shown.
+- **Kubernetes.** One workspace volume shared by the filesystem, shell, browser and
+  document pods; the API token is required and created by `nanoctl`.
+- **Fixed on the way:**
+  - Every chat turn that ran a tool crashed on a duplicate `step` argument.
+  - On Linux the shell daemon misread its own sandbox check and refused all commands.
+  - PowerShell could not start inside a Windows boot service (no usable desktop).
+  - The browser's element argument was called `ref`, which plans reserve for
+    references between steps, so `click` could never be planned.
+- **Checked live on Linux** (Ubuntu 24.04 under WSL): the shell, sub-agent, document
+  and distributed tests, and a real `server install` under systemd, including
+  isolation, reinstall and purge. The images for the API, runtime, daemons and
+  shell build.
+- **Not run here:**
+  - An elevated `server install` on Windows. The desktop fix above was confirmed in
+    a simulation of a service, not in the real one.
+  - A real Kubernetes cluster, the containers under Compose, and the browser image.
+  - The AppArmor profile in `docs/dedicated-server.md`.
+- **Known limits.** What `click` treats as a commit button is a heuristic for English
+  labels. `browser login` hands over cookies only. On Windows Nano's user can still
+  read files that every user may read.
+
+## Part 9: Making tool use work with a 7B model
+
+Tested live with `mistral` (7B) through Ollama on the whole stack, with a 16k context.
+
+- **One tool call at a time** (`steps.py`). Small models cannot plan a whole graph,
+  so they choose one call, see its result, and choose the next. Decoding is
+  constrained to the real operations and their arguments. Automatic for local
+  endpoints; `NANO_LLM_PLANNING=auto|steps|graph` overrides it.
+- **`shell.install`** installs packages from conda-forge into Nano's space with a
+  pinned, checksummed micromamba, inside the sandbox and without elevation.
+- **Recipes** (`recipes.py`). The requested file type decides which program to
+  install and what to run. The model writes the content. A file with no recipe
+  leaves the model to work out the steps itself.
+- **Long text is written separately**, not inside JSON, and checked: no
+  placeholders, complete LaTeX, known packages, valid JSON and Python.
+- **Sub-agents must deliver.** A job that names a file succeeds only if that file
+  exists, is new, has the right type and was not made from another job's source.
+- **Plain questions get only reading tools and commands**, because mistral would
+  answer and then go on to change things.
+
+| Request | Result with mistral 7B |
+|---|---|
+| LaTeX PDF about otters | 46–88 s, including the TeX install when needed; plain layout, doubtful facts |
+| LaTeX PDF, Pythagoras with proof | 95 s, corrected its own LaTeX error; **the proof is circular** |
+| Word report | 31–34 s; **one claim about the physics is wrong** |
+| Water cycle diagram (PNG) | 39 s; **some arrows are wrong** |
+| Bar chart of populations | 125 s, with figures it looked up |
+| MP3 beep | 22 s |
+| Weekday schedule, disk space, Rust version | correct |
+| Usual weather in Lisbon in May | found nothing usable, and said so |
+
+- **What the checks do not cover.** They establish that a file is real and valid, not
+  that its content is true. That is limited by the model.
+- **Still weak:** open-ended research, and jobs without a recipe.
+- **Not run here:** `shell.install` on Linux, in Docker or in Kubernetes.
+
 ## Repo cleanup
 
 - One Cargo workspace (per-crate `Cargo.lock`s removed; shared `target/`).
@@ -395,10 +506,10 @@ Goal: Nano as the only thing an agent PC runs, reachable from the whole LAN.
 
 ## Limitations and decisions for you
 
-1. **No live cluster validation.** The manifests pass structural tests and
-   the runtime parses the production ConfigMap, but nothing has been applied
-   to a cluster or built with Docker here. The first `kubectl apply` and
-   `docker build` may need small fixes. The image names `nano/runtime`,
+1. **No live cluster validation.** The manifests pass structural tests, the
+   runtime parses the production ConfigMap, and all images but the browser's
+   build, but nothing has been applied to a cluster. The first `kubectl apply`
+   may need small fixes. The image names `nano/runtime`,
    `nano/daemons` and `nano/api` are placeholders: push to your registry and
    set them in a kustomize overlay.
 2. **Moved keys lose `ctx.storage`.** When you scale a sharded daemon, keys

@@ -70,12 +70,19 @@ spec:
         app.kubernetes.io/name: nano-filesystem
         app.kubernetes.io/component: tool-daemon
         nano.dev/daemon: "true"
+        nano.dev/workspace: "true"
     spec:
+      affinity:   # all pods that mount the workspace run on one node (workspace.yaml)
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: { matchLabels: { nano.dev/workspace: "true" } }
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch   # do not walk the whole workspace at every start
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: daemon
@@ -108,6 +115,8 @@ spec:
             - { name: config, mountPath: /etc/nano, readOnly: true }
             - { name: workspace, mountPath: /data/workspace }
       volumes:
+        - name: workspace
+          persistentVolumeClaim: { claimName: nano-workspace }
         - name: tmp
           emptyDir: {}
         - name: config
@@ -121,9 +130,3 @@ spec:
         accessModes: [ReadWriteOnce]
         resources:
           requests: { storage: 1Gi }
-    - metadata:
-        name: workspace
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests: { storage: 10Gi }

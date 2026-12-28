@@ -1,0 +1,145 @@
+"""Nano learns to do something it has no tool for: chat -> sub-agent -> sandboxed shell -> memory.
+
+Everything is real (runtime, daemons, sandbox, HTTP API) except the planner,
+which is scripted (agent_planner.py). The internal token is on, as in
+``nanoctl up``.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.request
+
+import grpc
+import pytest
+
+import nano_rpc
+from harness import Cluster, free_port
+from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
+
+
+@pytest.fixture
+def stack(make_cluster, monkeypatch, tmp_path) -> Cluster:
+    monkeypatch.setenv("NANO_INTERNAL_TOKEN", "internal-test-token")
+    monkeypatch.setenv("NANO_LLM_PROVIDER", "custom")
+    monkeypatch.setenv("NANO_LLM_ADAPTER", "agent_planner:AgentPlanner")
+    c = make_cluster()
+    (tmp_path / "ws").mkdir()
+    c.add_daemon("shell", ["-m", "nano_shell"], env={
+        "NANO_SPACE": str(tmp_path / "space"), "NANO_SHELL_WORKSPACE": str(tmp_path / "ws")})
+    c.add_daemon("memory", ["-m", "nano_memory"])
+    c.runtime_port = free_port()
+    c.add_daemon("agents", ["-m", "nano_agents"],
+                 env={"NANO_AGENTS_RUNTIME_ADDR": f"127.0.0.1:{c.runtime_port}"})
+    c.start_runtime()
+    c.start_api()
+    return c
+
+
+def chat(c: Cluster, text: str) -> list[tuple[str, dict]]:
+    req = urllib.request.Request(f"http://127.0.0.1:{c.api.port}/v1/chat", method="POST", data=json.dumps(
+        {"messages": [{"role": "user", "content": text}], "stream": True, "timeout_s": 200}).encode(),
+        headers={"content-type": "application/json"})
+    events, kind = [], ""
+    with urllib.request.urlopen(req, timeout=220) as r:
+        for raw in r:
+            line = raw.decode().rstrip()
+            if line.startswith("event: "):
+                kind = line[7:]
+            elif line.startswith("data: ") and line != "data: [DONE]":
+                events.append((kind, json.loads(line[6:])))
+    return events
+
+
+def tools(events) -> list[str]:
+    return [f"{t['service']}.{t['operation']}" for k, d in events if k == "plan" for t in d["tasks"]]
+
+
+def test_learns_a_missing_tool_once(stack, tmp_path):
+    first = chat(stack, "write a greeting with greeter")
+    assert "agents.run" in tools(first), first
+    greeting = tmp_path / "ws" / "greeting.txt"
+    assert "hello from" in greeting.read_text(), first
+    assert (tmp_path / "space" / "opt" / "greeter").is_dir()
+
+    with stack.client() as client:
+        from nano_orchestrator.models import RuntimePlan, RuntimeTask
+
+        plan_id = client.submit(RuntimePlan(tasks=[
+            RuntimeTask(id="s", service="agents", operation="status", arguments={"name": "greeter"}),
+            RuntimeTask(id="m", service="memory", operation="recall", arguments={"category": "procedures"})]))
+        out = client.outputs(client.wait(plan_id, timeout=20))
+    assert out["s"]["status"] == "done" and out["s"]["verified"] is True
+    assert len(out["s"]["commands"]) == 2, "the failed check must send it back to work"
+    assert "greeter" in json.dumps(out["m"])
+
+    greeting.unlink()
+    second = chat(stack, "write a greeting with greeter again")
+    assert "agents.run" not in tools(second) and "shell.run" in tools(second), second
+    assert "hello from" in greeting.read_text()
+
+
+def test_cancel_stops_the_sub_agents_command(stack):
+    from nano_orchestrator.models import RuntimePlan, RuntimeTask
+
+    with stack.client() as client:
+        plan_id = client.submit(RuntimePlan(tasks=[RuntimeTask(
+            id="a", service="agents", operation="run", timeout_ms=120_000,
+            arguments={"name": "x", "goal": "sleep forever"})]))
+        deadline = time.monotonic() + 40
+        while len(client.list_plans(active_only=True)) < 2:
+            assert time.monotonic() < deadline, stack.logs()
+            time.sleep(0.2)
+        time.sleep(1)
+        assert client.cancel(plan_id, "test")
+        while client.list_plans(active_only=True):
+            assert time.monotonic() < deadline, stack.logs()
+            time.sleep(0.2)
+
+
+def test_the_token_is_required(stack):
+    """What a sandboxed command would try: talk to the runtime or a daemon directly."""
+    from nano.service.v1 import service_pb2, service_pb2_grpc
+
+    for port, call in (
+        (stack.runtime_port, lambda ch: runtime_pb2_grpc.RuntimeServiceStub(ch).ListServices(
+            runtime_pb2.ListServicesRequest(), timeout=5)),
+        (stack.daemons["shell"][0].port, lambda ch: service_pb2_grpc.ToolServiceStub(ch).Describe(
+            service_pb2.DescribeRequest(), timeout=5)),
+    ):
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as ch, pytest.raises(grpc.RpcError) as e:
+            call(ch)
+        assert e.value.code() == grpc.StatusCode.UNAUTHENTICATED
+        with nano_rpc.channel(f"127.0.0.1:{port}") as ch:
+            call(ch)
+
+
+def test_a_small_model_is_kept_on_track(make_cluster, monkeypatch, tmp_path):
+    monkeypatch.setenv("NANO_INTERNAL_TOKEN", "internal-test-token")
+    monkeypatch.setenv("NANO_LLM_PROVIDER", "custom")
+    monkeypatch.setenv("NANO_LLM_ADAPTER", "step_planner:StepPlanner")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "old.txt").write_text("about tea")
+    c = make_cluster()
+    c.add_daemon("shell", ["-m", "nano_shell"], env={
+        "NANO_SPACE": str(tmp_path / "space"), "NANO_SHELL_WORKSPACE": str(ws)})
+    c.add_daemon("filesystem", ["-m", "nano_fs"], env={"NANO_FS_ROOTS": f"workspace={ws}"})
+    c.add_daemon("memory", ["-m", "nano_memory"])
+    c.runtime_port = free_port()
+    c.add_daemon("agents", ["-m", "nano_agents"],
+                 env={"NANO_AGENTS_RUNTIME_ADDR": f"127.0.0.1:{c.runtime_port}"})
+    c.start_runtime()
+    c.start_api()
+    events = chat(c, "make a note about otters")
+    assert (ws / "note.txt").read_text() == "about otters", events
+    assert tools(events) == ["agents.run"], "a job that was checked is not started again"
+    assert [d["content"] for k, d in events if k == "message"] == ["Made and checked: note.txt."]
+    with c.client() as client:
+        from nano_orchestrator.models import RuntimePlan, RuntimeTask
+
+        out = client.outputs(client.wait(client.submit(RuntimePlan(tasks=[
+            RuntimeTask(id="m", service="memory", operation="recall", arguments={"category": "procedures"})])), timeout=20))
+    assert "RESULT.txt" in json.dumps(out["m"]) and "note.txt" not in json.dumps(
+        [e["data"]["commands"] for e in out["m"]["entries"]]), "file names of one job are not advice for the next"

@@ -55,3 +55,28 @@ spec:
     # Model endpoint over HTTPS (tighten to your LLM's CIDR in an overlay).
     - ports:
         - { protocol: TCP, port: 443 }
+---
+# Commands Nano runs: the public internet (to look things up and download), but
+# neither the cluster (runtime, API, other daemons) nor the local network. This
+# needs a CNI that enforces NetworkPolicy, which not every local cluster has.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nano-shell-egress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nano-shell
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]

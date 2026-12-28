@@ -23,17 +23,21 @@ Deterministic guarantees, independent of how good the model is:
 * Physical steps must target a concrete device, never a ``{"ref"}`` to a
   device found earlier in the same graph; such a plan is sent back to the
   planner to split into "find" and "use" steps.
+
+Steps that act on websites or create scheduled tasks are gated in approvals.py.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import ValidationError
 
+from . import steps as step_planning
 from .catalog import ToolCatalog
 from .compiler import PlanCompileError, compile_execution_graph
 from .graph_utils import iter_refs
@@ -72,6 +76,36 @@ TURN_POLICY = """NANO TURN POLICY
 8. For web pages: web-search.fetch for plain pages; browser.read when the page needs JavaScript or a
    login. browser.read needs only the URL. Tabs are internal: never ask the user about tabs; only use a
    tab id that a previous step's results returned. To look at a linked page, use the link's href.
+9. To do something on a website (fill in a form, press a button): browser.open, then browser.snapshot in the
+   next step to get the refs, then browser.fill / browser.click with element = such a ref ("e12") and site = the tab's address.
+   Their result is a new snapshot. browser.submit presses buttons that commit to something. Nano asks the user for
+   permission by itself; do not ask for it.
+"""
+
+SHELL_POLICY = """TERMINAL
+Use shell.run for anything a command on this machine can do. It starts in the workspace (the same files as
+filesystem's workspace: root). It cannot write anywhere but the workspace and $NANO_SPACE and never has admin
+rights, so do not try sudo or elevation. A PROCEDURE in memory says how something worked before: follow it.
+Long text belongs in a file (filesystem.write), then run the program on that file.
+Missing software: shell.install installs most programs by name (LaTeX: tectonic).
+"""
+
+SCHEDULE_POLICY = """SCHEDULED TASKS
+When the user wants something done later or regularly ("every morning", "in two hours", "each Monday"), use
+schedule.create, with exactly one of cron (minute hour day month weekday, local time), every_minutes, or at (local
+date and time). Work the time out from CURRENT TIME. goal is a complete instruction, because the task sees nothing
+of this conversation. Do not do the job now unless the user also asked for that. Tasks run without the user, so
+they cannot print, use other devices, or act on websites; say so if the user wants that.
+"""
+
+AGENTS_POLICY = """NOT KNOWING HOW IS NOT A REASON TO STOP
+When the request needs software that may not be installed, or know-how that neither the tools nor memory cover
+(for example a LaTeX PDF with no TeX on this machine), do not refuse, do not ask the user to install anything,
+and do not settle for a different format. Hand the WHOLE job, including the final result the user wants, to a
+sub-agent with agents.run: it looks up how online, installs what is missing, does the job and checks it. Give it
+a short name for the capability ("latex"), a complete goal (it sees nothing of this conversation), and the files it
+must produce. Independent jobs can go to several sub-agents at once.
+What it learned is saved in memory as a procedure, so next time use that directly.
 """
 
 _CONFIRM_RE = re.compile(r"\(confirm: ([^)]+)\)\s*$")
@@ -96,6 +130,8 @@ def memory_plan(query: str) -> RuntimePlan:
                     arguments={"query": query[:500], "limit": 8}, timeout_ms=10_000),
         RuntimeTask(id="devices", service="memory", operation="recall",
                     arguments={"category": "devices", "limit": 50}, timeout_ms=10_000),
+        RuntimeTask(id="sites", service="memory", operation="recall",
+                    arguments={"category": "sites", "limit": 200}, timeout_ms=10_000),
     ])
 
 
@@ -111,6 +147,7 @@ class MemoryContext:
     relevant: list[dict[str, Any]] = field(default_factory=list)
     devices: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
+    sites: set[str] = field(default_factory=set)  # where the user lets Nano click and type
 
     @classmethod
     def from_outputs(cls, outputs: dict[str, Any]) -> MemoryContext:
@@ -118,7 +155,10 @@ class MemoryContext:
         devices = [_compact_entry(e) for e in (outputs.get("devices") or {}).get("entries", [])]
         dev_keys = {d["key"] for d in devices}
         relevant = [r for r in relevant if not (r["category"] == "devices" and r["key"] in dev_keys)]
-        return cls(available=True, relevant=relevant, devices=devices)
+        relevant = [r for r in relevant if r["category"] != "sites"]
+        sites = {e["data"]["site"] for e in (outputs.get("sites") or {}).get("entries", [])
+                 if e["data"].get("confirmed") and e["data"].get("site")}
+        return cls(available=True, relevant=relevant, devices=devices, sites=sites)
 
     def device_for_uri(self, uri: str) -> dict[str, Any] | None:
         for d in self.devices:
@@ -162,15 +202,20 @@ def is_affirmative(text: str) -> bool:
     return bool(_AFFIRM_RE.match(text or ""))
 
 
-def confirm_plan(memory: MemoryContext, uris: list[str]) -> RuntimePlan | None:
-    """Mark the devices behind ``uris`` as confirmed in memory."""
-    tasks = []
+def confirm_plan(memory: MemoryContext, uris: list[str], sites: list[str] = ()) -> RuntimePlan | None:
+    """Mark the devices behind ``uris``, and ``sites``, as confirmed in memory.
+
+    Only ``memory.confirm`` can do that, and planners cannot call it.
+    """
+    tasks = [RuntimeTask(id=f"site{i}", service="memory", operation="confirm", timeout_ms=10_000,
+                         arguments={"category": "sites", "key": re.sub(r"[^a-z0-9]+", "-", site), "title": site,
+                                    "data": {"site": site, "confirmed": True}}) for i, site in enumerate(sites)]
     for i, uri in enumerate(uris):
         device = memory.device_for_uri(uri)
         if device is None:
             continue
         device["data"]["confirmed"] = True
-        tasks.append(RuntimeTask(id=f"confirm{i}", service="memory", operation="remember",
+        tasks.append(RuntimeTask(id=f"confirm{i}", service="memory", operation="confirm",
                                  arguments={"category": "devices", "key": device["key"],
                                             "data": {"confirmed": True}}, timeout_ms=10_000))
     return RuntimePlan(tasks=tasks) if tasks else None
@@ -521,6 +566,22 @@ def unread_url_note(current: str, steps: list[dict[str, Any]]) -> str | None:
             "that need JavaScript or a login) before replying.")
 
 
+_GAVE_UP_RE = re.compile(
+    r"\b(can(no|')?t|unable to|not able to|don'?t have|do not have|isn'?t installed|not installed|"
+    r"you('ll| will)? need to install|no (tool|way|software))\b", re.I)
+
+
+def gave_up_note(decision: TurnDecision, catalog: ToolCatalog | None, steps: list[dict[str, Any]]) -> str | None:
+    """The planner declares something impossible although a sub-agent never tried to find a way."""
+    if catalog is None or not catalog.operation("agents", "run") or not _GAVE_UP_RE.search(decision.message):
+        return None
+    if any(t.get("tool") == "agents.run" for s in steps for t in s.get("tasks", [])):
+        return None
+    return ("Do not tell the user it is not possible yet. If software or know-how is missing, run agents.run with "
+            "the whole job as its goal: it can look things up online and install software. Reply that something "
+            "cannot be done only if it is not a matter of software or know-how.")
+
+
 def unfulfilled_note(intents: list[Intent], steps: list[dict[str, Any]]) -> str:
     """Deterministic footer when the user asked for a physical action that never ran."""
     ran = {t.get("tool") for s in steps for t in s.get("tasks", []) if t.get("state") == "SUCCEEDED"}
@@ -543,11 +604,26 @@ def build_turn_prompt(
     current: str,
     just_confirmed: list[str] | None = None,
     use_devices: list[str] | None = None,
+    instructions: str = "",
+    one_step: bool = False,
 ) -> str:
     parts = []
-    if catalog is not None:
-        parts.append(catalog.render_for_prompt())
-    parts.append(TURN_POLICY)
+    if one_step and catalog is not None:
+        parts += [step_planning.render_tools(step_planning.shown(catalog)), step_planning.rules(catalog)]
+        catalog = None
+    else:
+        if catalog is not None:
+            parts.append(catalog.render_for_prompt())
+        parts.append(TURN_POLICY)
+    if catalog is not None and catalog.operation("shell", "run"):
+        parts.append(SHELL_POLICY)
+    if catalog is not None and catalog.operation("agents", "run"):
+        parts.append(AGENTS_POLICY)
+    if catalog is not None and catalog.operation("schedule", "create"):
+        parts.append(SCHEDULE_POLICY)
+    if instructions:
+        parts.append(instructions)
+    parts.append(f"CURRENT TIME\n{time.strftime('%A %Y-%m-%d %H:%M')} ({time.strftime('%Z')}, local time)")
     parts.append(memory.render())
     if history_text:
         parts.append(f"CONVERSATION SO FAR\n\n{history_text}")
@@ -565,6 +641,10 @@ def build_turn_prompt(
         parts.append(f"STEPS ALREADY RUN THIS TURN\n{body}")
     else:
         parts.append("STEPS ALREADY RUN THIS TURN\nnone")
+    if one_step:
+        parts.append("NEXT\nChoose the next tool call for the current user message"
+                     + (", or reply if the steps above have done everything it asks for." if steps else "."))
+        return "\n\n".join(parts)
     parts.append(
         "DECIDE\nReturn a TurnDecision. action \"run\" with a graph for the next step; \"clarify\" with the "
         "question in message (and the choices in options); \"reply\" with the final answer in message. "
@@ -594,7 +674,8 @@ def decide_turn(
     """
     from .planning import PlanningError, plan_request
 
-    if not hasattr(llm, "decide"):
+    one_step = catalog is not None and step_planning.wanted(llm)
+    if not one_step and not hasattr(llm, "decide"):
         try:
             result = plan_request(prompt, llm, max_repairs=max_repairs, catalog=catalog, allow_empty=True)
         except PlanningError as e:
@@ -605,12 +686,14 @@ def decide_turn(
 
     failures: list[ValidationFailure] = []
     attempt_prompt = prompt
+    said = prompt.rpartition("CURRENT USER MESSAGE\n\n")[2].partition("\n\nSTEPS ALREADY RUN THIS TURN\n")[0]
     for attempt in range(max_repairs + 1):
         try:
-            decision = llm.decide(attempt_prompt)
+            decision = llm.next_step(attempt_prompt, catalog) if one_step else llm.decide(attempt_prompt)
         except (ValidationError, ValueError, TypeError) as e:
             failures.append(_failure("LLM_OUTPUT_INVALID", str(e)[:500]))
-            attempt_prompt = f"{prompt}\n\nYOUR PREVIOUS OUTPUT WAS NOT A VALID TurnDecision:\n{str(e)[:800]}"
+            attempt_prompt = (f"{prompt}\n\nYOUR PREVIOUS OUTPUT WAS NOT A VALID "
+                              f"{'ANSWER' if one_step else 'TurnDecision'}:\n{str(e)[:800]}")
             continue
         if decision.action != "run":
             return decision, None, attempt + 1
@@ -626,13 +709,21 @@ def decide_turn(
             return TurnDecision(action="reply", message=decision.message), None, attempt + 1
         validation = validate_execution_graph(graph, catalog)
         current = list(validation.failures)
+        if one_step and not current and (problem := step_planning.cron_problem(said, graph.nodes[0])):
+            current = [_failure("GRAPH_INVALID", problem)]
         if not current:
             try:
-                return decision, compile_execution_graph(graph), attempt + 1
+                plan = compile_execution_graph(graph)
+                return decision, catalog.extend_timeouts(plan) if catalog else plan, attempt + 1
             except PlanCompileError as e:
                 current = [_failure("COMPILE_FAILED", str(e))]
         failures.extend(current)
         listing = "\n".join(f"- [{f.code}] {f.node_id or 'graph'}: {f.message}" for f in current)
+        if one_step:
+            node = graph.nodes[0]
+            attempt_prompt = (f"{prompt}\n\nYOUR PREVIOUS CALL WAS REFUSED. Correct it, or choose another tool.\n"
+                              f"{node.service}.{node.operation} {json.dumps(node.arguments, ensure_ascii=False)}\n{listing}")
+            continue
         attempt_prompt = (f"{prompt}\n\nYOUR PREVIOUS GRAPH FAILED VALIDATION. Fix every failure and keep the "
                           f"rest unchanged.\nGRAPH\n{graph.model_dump_json()}\nFAILURES\n{listing}")
     raise TurnPlanningError("planner did not produce a valid decision after repairs", failures, max_repairs + 1)

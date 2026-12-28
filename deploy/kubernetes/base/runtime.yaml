@@ -48,6 +48,16 @@ data:
     [services.browser]
     statefulset = { name = "nano-browser", service = "nano-browser", namespace = "nano", replicas = 1, port = 50067 }
 
+    [services.shell]
+    statefulset = { name = "nano-shell", service = "nano-shell", namespace = "nano", replicas = 1, port = 50068 }
+    max_concurrency = 4
+
+    [services.agents]
+    statefulset = { name = "nano-agents", service = "nano-agents", namespace = "nano", replicas = 2, port = 50069 }
+
+    [services.schedule]
+    statefulset = { name = "nano-schedule", service = "nano-schedule", namespace = "nano", replicas = 1, port = 50071 }
+
     [services.pronsole]
     statefulset = { name = "nano-pronsole", service = "nano-pronsole", namespace = "nano", replicas = 1, port = 50070 }
 ---

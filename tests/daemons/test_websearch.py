@@ -181,6 +181,8 @@ async def test_ssrf_guard_blocks_private_addresses_by_default(web, tmp_path):
     async with running(build_daemon(settings(web, allow_private="0"), state_dir=tmp_path)) as c:
         state, _, err, _ = await c.call("fetch", {"url": f"{web}/page.html"})
         bad = await c.call("fetch", {"url": "file:///etc/passwd"})
+        for host in ("100.64.0.1", "[::ffff:127.0.0.1]", "[64:ff9b::7f00:1]"):
+            assert (await c.call("fetch", {"url": f"http://{host}/"}))[2].code == "BLOCKED_ADDRESS", host
     assert state == "FAILED" and err.code == "BLOCKED_ADDRESS"
     assert bad[0] == "FAILED" and bad[2].code == "INVALID_INPUT"
 

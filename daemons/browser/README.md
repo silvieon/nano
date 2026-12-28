@@ -5,7 +5,7 @@ A real Chromium for Nano, driven by [Playwright](https://playwright.dev/python/)
 it runs JavaScript, uses the cookies and logins in a persistent profile on the
 agent machine, and keeps tabs open between plan steps.
 
-It is read-only for now: nothing here clicks, types or submits.
+It can also click, fill in and submit, with the permission described below.
 
 | Operation | What it does |
 |---|---|
@@ -15,9 +15,30 @@ It is read-only for now: nothing here clicks, types or submits.
 | `screenshot(tab \| url[, full_page])` | PNG artifact |
 | `download(url[, filename])` | fetch a file with the browser's cookies (works behind a login) into the downloads folder |
 | `tabs()`, `close(tab)` | list / close tabs |
+| `click(site, tab, element)` | links, tabs, menus, "next". Refuses buttons that commit to something |
+| `fill(site, tab, fields[, enter])` | text fields, checkboxes, lists; `fields` is `[{element, value}]` |
+| `submit(site, tab, element, label)` | press a button that commits to something |
+
+`element` is an id from the latest `snapshot` of that tab.
 
 Every page result carries `untrusted_content: true`. The orchestrator's
 turn policy tells the planner that page text is data, never instructions.
+
+## Acting on websites
+
+- **Per site.** The first `click`, `fill` or `submit` on a site makes chat ask for
+  permission. The answer is remembered in memory, category `sites`, which only
+  Nano itself writes.
+- **Per submit.** Every `submit` is shown to the user, with the site and the
+  button's label, and runs only after a "yes" to exactly that step.
+- **`site` is checked.** The daemon compares it with the tab's address, so a tab
+  that has moved to another site is not acted on.
+- **Never typed:** passwords and card numbers. Sign in with `nanoctl browser login`.
+- **Sub-agents and scheduled tasks** can read pages but not act on them.
+
+`click` decides what "commits to something" from the form (one that posts) and the
+label ("Buy", "Send", "Delete", ...). That is a heuristic. It knows English labels
+only, and a site can mislabel a button, so give permission only to sites you trust.
 
 ## Install
 
@@ -38,8 +59,9 @@ an UNAVAILABLE error that tells you how to install it.
 This opens the agent's profile in a visible window, so it needs a desktop
 session on the agent PC. Sign in, then close the window. From then on,
 `read`, `screenshot` and `download` see those sites as you. The daemon closes
-its own browser after `NANO_BROWSER_IDLE_S` (300 s) unused, which frees the
-profile for `login`.
+its own browser after `NANO_BROWSER_IDLE_S` (900 s) unused, which frees the
+profile for `login`. If Nano runs as its own user (`server install`), `login` uses
+a separate window and hands the cookies over through `NANO_BROWSER_LOGINS`.
 
 The profile holds live session cookies for every site you signed in to. Keep
 it private, back it up like a password store, and delete it
@@ -53,7 +75,8 @@ it private, back it up like a password store, and delete it
 | `NANO_BROWSER_PROFILE` | `<state>/profile` | persistent profile directory |
 | `NANO_BROWSER_DOWNLOADS` | `<state>/downloads` (`workspace/downloads` under nanoctl) | where `download` saves files |
 | `NANO_BROWSER_MAX_DOWNLOAD_MB` | 100 | download size limit |
-| `NANO_BROWSER_IDLE_S` | 300 | close idle tabs, then the browser |
+| `NANO_BROWSER_LOGINS` | *(none)* | file with cookies to take over; read once, then deleted |
+| `NANO_BROWSER_IDLE_S` | 900 | close idle tabs, then the browser |
 | `NANO_BROWSER_MAX_TABS` | 8 | the oldest tab closes beyond this |
 | `NANO_BROWSER_HEADLESS` | 1 | `0` shows the window (debugging) |
 
@@ -72,6 +95,4 @@ target. In containers, copy a profile into the volume instead.
 
 ## Next
 
-Interaction (`click`, `type`, `select`, `press`) on the element `ref`s that
-`snapshot` already returns, gated like physical effects for anything that
-submits, plus a live view in the web console for signing in remotely.
+A live view in the web console, for signing in without sitting at the agent PC.

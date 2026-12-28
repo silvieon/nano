@@ -3,9 +3,10 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from nano_orchestrator.agent import gave_up_note
 from nano_orchestrator.catalog import ToolCatalog
 from nano_orchestrator.graph_utils import find_cycle_members, iter_refs
-from nano_orchestrator.models import ExecutionGraph
+from nano_orchestrator.models import ExecutionGraph, RuntimePlan, RuntimeTask, TurnDecision
 from nano_orchestrator.planning import plan_request
 from nano_orchestrator.validation import ValidationCode, validate_execution_graph
 
@@ -171,3 +172,33 @@ def test_argument_values_checked_against_schema():
     assert any("'mode' must be one of ['overwrite', 'append'], got 'replace'" in p for p in problems)
     assert any("unknown argument 'extra'" in p for p in problems)
     assert any("'count' must be of type integer, got bool" in p for p in problems)
+
+
+AGENT_CATALOG = ToolCatalog.from_dict({"services": {
+    "shell": {"operations": {"run": {"input_schema": {"x-nano-timeout-ms": 600_000}}}},
+    "agents": {"operations": {"run": {}}},
+    "printing": {"operations": {"print": {"input_schema": {"x-nano-effects": "physical"}}, "status": {}}},
+}})
+
+
+def test_sub_agents_get_neither_agents_nor_physical_operations():
+    assert set(AGENT_CATALOG.without("agents", effects=False).to_dict()["services"]) == {"shell", "printing"}
+    reduced = AGENT_CATALOG.without("agents", effects=False)
+    assert reduced.operation("printing", "status") and not reduced.operation("printing", "print")
+    assert AGENT_CATALOG.without("agents").operation("printing", "print")
+
+
+def test_timeouts_grow_to_what_the_operation_declares():
+    plan = AGENT_CATALOG.extend_timeouts(RuntimePlan(tasks=[
+        RuntimeTask(id="a", service="shell", operation="run", arguments={}, timeout_ms=30_000),
+        RuntimeTask(id="b", service="shell", operation="run", arguments={}, timeout_ms=900_000),
+        RuntimeTask(id="c", service="printing", operation="status", arguments={}, timeout_ms=30_000)]))
+    assert [t.timeout_ms for t in plan.tasks] == [600_000, 900_000, 30_000]
+
+
+def test_giving_up_is_questioned_until_a_sub_agent_tried():
+    decision = TurnDecision(action="reply", message="I can't create a PDF: LaTeX is not installed.")
+    assert "agents.run" in gave_up_note(decision, AGENT_CATALOG, [])
+    assert gave_up_note(decision, AGENT_CATALOG, [{"tasks": [{"tool": "agents.run"}]}]) is None
+    assert gave_up_note(decision, CATALOG, []) is None
+    assert gave_up_note(TurnDecision(action="reply", message="Paris."), AGENT_CATALOG, []) is None

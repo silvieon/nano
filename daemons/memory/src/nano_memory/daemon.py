@@ -11,6 +11,13 @@ The orchestrator queries memory at the start of every chat turn, before
 planning, so known devices, preferences and facts are used instead of being
 rediscovered or asked for again.
 
+``confirmed`` records the user's permission, so ``remember`` ignores it;
+only ``confirm``, which planners cannot call, sets it.
+
+``usage_add`` and ``usage_report`` keep the count of model calls (see
+``nano_orchestrator.usage``). They are for Nano itself (``x-nano-internal``):
+planners do not see them.
+
 Storage is one SQLite database in the daemon's state directory (run one
 replica; it is the system of record).
 """
@@ -38,6 +45,7 @@ CATEGORIES: dict[str, str] = {
     "preferences": "How the user wants things done (default printer, formats, units, tone).",
     "places": "Locations, rooms and what is in them.",
     "procedures": "Multi-step procedures the user taught Nano or that worked before.",
+    "sites": "Websites the user lets Nano click and type on. Written only by Nano itself.",
     "facts": "Other durable facts worth remembering.",
 }
 _CATEGORY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -80,6 +88,19 @@ class MemoryStore:
                     PRIMARY KEY (category, key)
                 );
                 CREATE INDEX IF NOT EXISTS entries_updated ON entries(updated);
+                CREATE TABLE IF NOT EXISTS usage (
+                    task_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    source TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    calls INTEGER NOT NULL,
+                    input_tokens INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL,
+                    seconds REAL NOT NULL,
+                    PRIMARY KEY (task_id, model)
+                );
+                CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
                 """
             )
 
@@ -141,6 +162,38 @@ class MemoryStore:
                 rows = self._db.execute("SELECT * FROM entries ORDER BY updated DESC").fetchall()
         return [self._row(r) for r in rows]
 
+    def usage_add(self, task_id: str, source: str, name: str, rows: list[dict[str, Any]]) -> None:
+        """Keyed by task, so a retried task is counted once."""
+        now = time.time()
+        with self._lock:
+            self._db.executemany(
+                "INSERT OR IGNORE INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(task_id, now, source, name, str(r.get("model") or "unknown"),
+                  *(max(0, r.get(k) or 0) for k in ("calls", "input_tokens", "output_tokens", "seconds")))
+                 for r in rows])
+            self._db.commit()
+
+    def usage_report(self, days: int) -> dict[str, Any]:
+        sums = "SUM(calls) calls, SUM(input_tokens) input_tokens, SUM(output_tokens) output_tokens, SUM(seconds) seconds"
+        # Whole local days, today included.
+        since = "CAST(strftime('%s', 'now', 'localtime', 'start of day', ?, 'utc') AS REAL)"
+        arg = f"-{days - 1} days"
+        groups = {"by_day": "date(ts, 'unixepoch', 'localtime')", "by_model": "model", "by_source": "source",
+                  "by_agent": "name"}
+        out: dict[str, Any] = {"days": days}
+        with self._lock:
+            out["today"] = time.strftime("%Y-%m-%d")
+            out["total"] = dict(self._db.execute(
+                f"SELECT {sums} FROM usage WHERE ts >= {since}", (arg,)).fetchone())
+            for key, expr in groups.items():
+                where = "AND name != ''" if key == "by_agent" else ""
+                order = "1" if key == "by_day" else "SUM(input_tokens + output_tokens) DESC"
+                out[key] = [dict(r) for r in self._db.execute(
+                    f"SELECT {expr} AS key, {sums} FROM usage WHERE ts >= {since} {where} "
+                    f"GROUP BY 1 ORDER BY {order} LIMIT 400", (arg,))]
+        out["total"] = {k: v or 0 for k, v in out["total"].items()}
+        return out
+
     def counts(self) -> dict[str, int]:
         with self._lock:
             rows = self._db.execute("SELECT category, COUNT(*) AS n FROM entries GROUP BY category").fetchall()
@@ -183,6 +236,10 @@ def score(entry: dict[str, Any], query_terms: list[str]) -> float:
         elif any(t in b for b in body):  # substring (e.g. an IP inside a URI)
             s += 0.5
     return s
+
+
+def _without_permission(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if k != "confirmed"}
 
 
 def validate_category(category: str) -> str:
@@ -245,9 +302,22 @@ def build_daemon(**daemon_kwargs: Any) -> ToolDaemon:
         if not key:
             raise InvalidInput("provide a key or a title")
         entry, created = await asyncio.to_thread(
-            db().put, category, key, title, dict(args.get("data") or {}), list(args.get("tags") or []),
+            db().put, category, key, title, _without_permission(args.get("data") or {}), list(args.get("tags") or []),
             f"task:{ctx.task_id}", args.get("merge", True),
         )
+        return {"entry": entry, "created": created}
+
+    @d.operation(
+        "confirm",
+        description="Record that the user gave permission for a device or site.",
+        input_schema={"type": "object", "required": ["category", "key", "data"], "x-nano-internal": True,
+                      "properties": {"category": {"type": S, "enum": ["devices", "sites"]}, "key": {"type": S},
+                                     "title": {"type": S}, "data": {"type": "object"}}},
+    )
+    async def confirm(ctx: TaskContext, args: dict) -> dict:
+        entry, created = await asyncio.to_thread(
+            db().put, args["category"], args["key"], args.get("title"), dict(args["data"]), [], f"task:{ctx.task_id}",
+            True)
         return {"entry": entry, "created": created}
 
     @d.operation(
@@ -274,7 +344,7 @@ def build_daemon(**daemon_kwargs: Any) -> ToolDaemon:
             data = item.pop("data", None) or {}
             data.update(item)
             entry, was_created = await asyncio.to_thread(
-                db().put, category, key, title, data, tags, f"task:{ctx.task_id}", True)
+                db().put, category, key, title, _without_permission(data), tags, f"task:{ctx.task_id}", True)
             created += was_created
             saved.append({"key": entry["key"], "title": entry["title"]})
         return {"category": category, "saved": saved, "created": created, "updated": len(saved) - created}
@@ -330,6 +400,27 @@ def build_daemon(**daemon_kwargs: Any) -> ToolDaemon:
     async def forget(ctx: TaskContext, args: dict) -> dict:
         deleted = await asyncio.to_thread(db().delete, validate_category(args["category"]), args["key"])
         return {"deleted": deleted}
+
+    @d.operation(
+        "usage_add",
+        description="Record model calls.",
+        input_schema={
+            "type": "object", "required": ["source", "rows"], "x-nano-internal": True,
+            "properties": {"source": {"type": S}, "name": {"type": S},
+                           "rows": {"type": "array", "items": {"type": "object"}}},
+        },
+    )
+    async def usage_add(ctx: TaskContext, args: dict) -> dict:
+        await asyncio.to_thread(db().usage_add, ctx.task_id, args["source"], args.get("name") or "", args["rows"])
+        return {}
+
+    @d.operation(
+        "usage_report",
+        description="Model calls and tokens of the last days, by day, model, source and sub-agent.",
+        input_schema={"type": "object", "x-nano-internal": True, "properties": {"days": {"type": "integer"}}},
+    )
+    async def usage_report(ctx: TaskContext, args: dict) -> dict:
+        return await asyncio.to_thread(db().usage_report, max(1, min(int(args.get("days") or 30), 366)))
 
     return d
 

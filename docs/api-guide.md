@@ -26,11 +26,13 @@ goes through one HTTP service, **nano-api**, which by default listens on
 `nanoctl up` runs the API, the runtime and every tool daemon. Use
 `--target docker` or `--target k8s` to run them in containers instead; the
 API is the same everywhere. The planner model is configured in `.env`
-(`NANO_LLM_BASE_URL`, `NANO_LLM_MODEL`, `NANO_LLM_API_KEY`).
+(`NANO_LLM_BASE_URL`, `NANO_LLM_MODEL`, `NANO_LLM_API_KEY`). Models on a local
+endpoint plan one step at a time; `NANO_LLM_PLANNING` (`auto`, `steps`, `graph`)
+overrides that.
 
 | Setting (`.env`) | Purpose |
 |---|---|
-| `NANO_API_TOKEN` | Requires `Authorization: Bearer <token>` on `/v1/*`. Required for any non-loopback `NANO_API_ADDR`: the API refuses to start without it. `nanoctl server setup` generates one. |
+| `NANO_API_TOKEN` | Requires `Authorization: Bearer <token>` on `/v1/*`. Required for any non-loopback `NANO_API_ADDR`: the API refuses to start without it. `nanoctl server setup` generates one; otherwise `nanoctl up` keeps one in `.nano-state/run/api.token`, because commands Nano runs could reach an open API. The examples below leave the header out. |
 | `NANO_API_CORS_ORIGINS` | Browser origins allowed to call the API, e.g. `http://localhost:5173` for a Vite dev server. |
 | `NANO_API_ADDR` | Listen address (default `127.0.0.1:8080`; `0.0.0.0:8080` serves the LAN). |
 | `NANO_API_UI` | `off` disables the web console at `/`. |
@@ -90,6 +92,9 @@ the message, but must send it back unchanged.
 
 ### What kind of answer you got
 
+`done` and the non-streaming response also have `usage`: the turn's model calls,
+`input_tokens`, `output_tokens` and seconds.
+
 Every chat response has a `kind`. A frontend should render each one
 differently:
 
@@ -113,13 +118,16 @@ happens:
 |---|---|
 | `memory` | `{devices, relevant, available}`: what memory returned (it is always queried first) |
 | `confirmed` | `{devices}`: the user's "yes" confirmed these devices |
-| `plan` | `{plan_id, step, tasks: [{task_id, service, operation, depends_on}]}`: a step is starting |
+| `plan` | `{plan_id, step, tasks: [{task_id, service, operation, arguments, depends_on}]}`: a step is starting. For `shell.run`, `arguments.command` is what runs |
 | `task` | a runtime event (`task_state` or `tool_event` with progress), as in the [events stream](http-api.md#events-sse) |
 | `confirm` | `{devices, tasks}`: a physical step is waiting for confirmation |
 | `delta` | `{content}`: the next piece of the assistant's text |
 | `message` | `{role, content}`: the complete assistant message |
 | `error` | `{code, message}` (planning or reply problems; the turn still ends normally) |
 | `done` | the same summary fields as the non-streaming response (`kind`, `plan_ids`, `options`, `pending_confirmation`, …) |
+
+While nothing happens, the stream carries a comment line (`: …`) every 15 s, so
+that proxies keep it open. SSE parsers skip these.
 
 `EventSource` only supports GET, so read a POST stream with `fetch`:
 
@@ -225,7 +233,31 @@ loopback and this machine's private /24) and where it may print with
 starts a fake LAN with two printers, a 3D printer and a router, and prints the
 settings to put in `.env`.
 
-## 4. Lower-level control
+## 4. Sub-agents, scheduled tasks and usage
+
+```bash
+curl -s localhost:8080/v1/agents                               # newest first, with their steps
+curl -s "localhost:8080/v1/usage?days=30"                      # total, by_day, by_source, by_model, by_agent
+curl -s localhost:8080/v1/schedules
+curl -s localhost:8080/v1/schedules -H 'content-type: application/json' \
+  -d '{"name": "morning news", "goal": "Save a summary of the top science news to news.md", "cron": "0 8 * * 1-5"}'
+curl -s -X POST "localhost:8080/v1/schedules/morning%20news/run"  # or pause / resume
+curl -s -X DELETE "localhost:8080/v1/schedules/morning%20news"
+```
+
+- **Sub-agents.** Each entry has `name`, `goal`, `state`, `status`, `tokens`,
+  `report` and `steps`, plus where it came from (`source`, `request`, `schedule`).
+  `state` is the task's; `status` is what the agent itself reported, so an agent can
+  succeed as a task and still say that something is missing. Poll while one is
+  running, and stop it with `POST /v1/plans/{plan_id}/cancel`.
+- **Scheduled tasks** take exactly one of `cron`, `every_minutes` (5 or more) and
+  `at`, in the server's local time. Posting an existing name replaces that task. A
+  sub-agent does the work, without devices or acting on websites; the last runs are
+  in `runs`, with their reports.
+- **Usage** counts model calls and tokens as the model's server reports them. Nano
+  does not know prices.
+
+## 5. Lower-level control
 
 Chat is built on these endpoints, and a frontend can use them directly:
 
@@ -254,7 +286,7 @@ curl -s localhost:8080/v1/services                             # tools, with JSO
 - **Plan preview.** `POST /v1/requests` with `"dry_run": true` returns the
   plan for a request without running it.
 
-## 5. Errors
+## 6. Errors
 
 | Status | When |
 |---|---|

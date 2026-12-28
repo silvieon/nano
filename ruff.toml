@@ -8,6 +8,6 @@ ignore = ["E501", "B008"]
 
 [lint.isort]
 known-first-party = [
-    "nano", "nano_orchestrator", "nano_daemon", "nano_fs", "nano_websearch",
-    "nano_pronsole", "nano_document", "nano_codegen", "support", "harness",
+    "nano", "nano_rpc", "nano_orchestrator", "nano_daemon", "nano_fs", "nano_websearch",
+    "nano_pronsole", "nano_document", "nano_codegen", "nano_shell", "nano_agents", "nano_schedule", "support", "harness",
 ]

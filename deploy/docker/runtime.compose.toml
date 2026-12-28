@@ -32,3 +32,14 @@ endpoints = ["http://printing:50066"]
 [services.browser]
 endpoints = ["http://browser:50067"]
 max_concurrency = 8
+
+[services.shell]
+endpoints = ["http://shell:50068"]
+max_concurrency = 4
+
+[services.agents]
+endpoints = ["http://agents:50069"]
+max_concurrency = 4
+
+[services.schedule]
+endpoints = ["http://schedule:50071"]

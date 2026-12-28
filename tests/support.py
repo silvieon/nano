@@ -28,7 +28,11 @@ def cargo() -> str | None:
 
 @functools.cache
 def build_binary(package: str, binary: str | None = None) -> Path:
-    """Build ``package`` (debug profile) and return the binary path."""
+    """Build ``package`` (debug profile) and return the binary path.
+
+    ``NANO_TEST_BIN`` names a directory with binaries that are built already."""
+    if ready := os.environ.get("NANO_TEST_BIN"):
+        return Path(ready) / f"{binary or package}{EXE}"
     cargo_bin = cargo()
     if cargo_bin is None:
         raise BuildError("cargo is not installed or not on PATH")

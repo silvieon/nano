@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import html as htmllib
 import json
+import os
 import string
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from nano_daemon import InvalidInput, Result, TaskContext, ToolDaemon, Unavailable
+from nano_daemon import InvalidInput, PermissionDenied, Result, TaskContext, ToolDaemon, Unavailable
 
 S = "string"
 
@@ -130,6 +131,17 @@ def build_daemon(**daemon_kwargs: Any) -> ToolDaemon:
     async def render(ctx, args):
         return {"html": _md_to_html(args["markdown"])}
 
+    # name=path;name=path, as for the filesystem daemon
+    roots = [Path(r.partition("=")[2]).resolve() for r in os.environ.get("NANO_FS_ROOTS", "").split(";") if "=" in r]
+
+    def readable(path: Path) -> bool:
+        """Workspace files and artifacts. Not, for example, Nano's own configuration."""
+        path = path.resolve()
+        if any(path.is_relative_to(r) for r in roots):
+            return True
+        daemons = d.state_dir.resolve().parent  # <daemons>/<name>/artifacts/...
+        return path.is_relative_to(daemons) and path.relative_to(daemons).parts[1:2] == ("artifacts",)
+
     @d.operation(
         "extract_text",
         description="Extract plain text from HTML/Markdown content or a PDF/text artifact URI.",
@@ -149,6 +161,8 @@ def build_daemon(**daemon_kwargs: Any) -> ToolDaemon:
             if parsed.scheme != "file":
                 raise InvalidInput("only file:// artifact URIs are supported")
             path = Path(url2pathname(parsed.path))
+            if not readable(path):
+                raise PermissionDenied(f"{uri} is neither a tool's artifact nor in the workspace")
             if not path.is_file():
                 raise InvalidInput(f"artifact not found: {uri}")
             if path.suffix.lower() == ".pdf" or path.read_bytes()[:5] == b"%PDF-":

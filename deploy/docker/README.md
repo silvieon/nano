@@ -32,7 +32,7 @@ Tool daemons are not published to the host. Only the runtime calls them.
 ## Configuration
 
 Compose reads the repository-root `.env` (optional; see `.env.example`) into
-the `api`, `web-search` and `codegen` containers:
+the `api`, `web-search`, `codegen` and `agents` containers:
 
 | Variable | |
 |---|---|
@@ -49,10 +49,24 @@ compose interpolation variable, not a container setting), and only once
 An LLM running on the host (Ollama, LM Studio and similar) is reachable from
 the containers as `http://host.docker.internal:<port>/v1`.
 
+Compose needs `NANO_INTERNAL_TOKEN`, which keeps the commands Nano runs from
+calling the runtime. `nanoctl up --target docker` generates it. If you call
+`docker compose` yourself, export a random value first.
+
+The `shell` container is the sandbox for those commands. It has a read-only image,
+no capabilities, its own network (without the API), and the `space` and
+`workspace` volumes. `docker volume rm nano_space` removes what Nano installed.
+
+The `filesystem`, `shell`, `browser` and `document` (read-only) containers share the
+`workspace` volume. The `schedule` container runs scheduled tasks in the time zone
+`TZ` from `.env`, UTC if it is not set.
+
 ## Build images individually
 
 ```bash
 docker build -f deploy/docker/runtime.Dockerfile -t nano/runtime:0.2.0 .
 docker build -f deploy/docker/daemons.Dockerfile -t nano/daemons:0.2.0 .
 docker build -f deploy/docker/api.Dockerfile     -t nano/api:0.2.0 .
+docker build -f deploy/docker/browser.Dockerfile -t nano/browser:0.2.0 .
+docker build -f deploy/docker/shell.Dockerfile   -t nano/shell:0.2.0 .
 ```

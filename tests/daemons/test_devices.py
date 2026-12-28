@@ -60,7 +60,9 @@ async def test_memory_categories_merge_and_recall(tmp_path):
             {"key": "net-10.0.0.9", "title": "voron-2", "kind": "3d_printer", "tags": ["3d_printer"]},
         ]})
         # The user's confirmation survives a later rediscovery (merge keeps fields).
-        await c.ok("remember", {"category": "devices", "key": "net-10.0.0.5", "data": {"confirmed": True}})
+        forged = await c.ok("remember", {"category": "devices", "key": "net-10.0.0.5", "data": {"confirmed": True}})
+        assert "confirmed" not in forged["entry"]["data"], "a planner cannot grant itself permission"
+        await c.ok("confirm", {"category": "devices", "key": "net-10.0.0.5", "data": {"confirmed": True}})
         again = await c.ok("remember_many", {"category": "devices", "entries": [
             {"key": "net-10.0.0.5", "title": "Office LaserJet", "kind": "printer", "state": "idle"}]})
         assert again["updated"] == 1 and again["created"] == 0
@@ -184,3 +186,15 @@ async def test_print_ipp_and_raw(tmp_path, lan_base):
     finally:
         ipp_printer.stop()
         raw_printer.stop()
+
+
+async def test_usage_is_counted_and_largest_first(tmp_path):
+    async with running(build_memory(state_dir=tmp_path)) as client:
+        row = {"model": "m", "calls": 2, "input_tokens": 100, "output_tokens": 10, "seconds": 1.5}
+        await client.ok("usage_add", {"source": "chat", "rows": [row]})
+        await client.ok("usage_add", {"source": "agent", "name": "small", "rows": [row]})
+        await client.ok("usage_add", {"source": "agent", "name": "big", "rows": [{**row, "input_tokens": 900}]})
+        out = await client.ok("usage_report", {"days": 7})
+    assert out["total"] == {"calls": 6, "input_tokens": 1100, "output_tokens": 30, "seconds": 4.5}
+    assert [r["key"] for r in out["by_agent"]] == ["big", "small"]
+    assert [r["key"] for r in out["by_day"]] == [out["today"]]

@@ -33,3 +33,14 @@ endpoints = ["http://127.0.0.1:50066"]
 [services.browser]
 endpoints = ["http://127.0.0.1:50067"]
 max_concurrency = 8
+
+[services.shell]
+endpoints = ["http://127.0.0.1:50068"]
+max_concurrency = 4
+
+[services.agents]
+endpoints = ["http://127.0.0.1:50069"]
+max_concurrency = 4
+
+[services.schedule]
+endpoints = ["http://127.0.0.1:50071"]

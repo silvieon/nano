@@ -13,6 +13,8 @@ images:
     newTag: "0.2.0"
   - name: nano/browser
     newTag: "0.2.0"
+  - name: nano/shell
+    newTag: "0.2.0"
 
 labels:
   - pairs:
@@ -31,5 +33,9 @@ resources:
   - network.yaml
   - printing.yaml
   - browser.yaml
+  - shell.yaml
+  - agents.yaml
+  - schedule.yaml
+  - workspace.yaml
   - pronsole.yaml
   - network-policy.yaml

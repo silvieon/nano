@@ -22,7 +22,7 @@ schema is also served at `/openapi.json`, with interactive docs at `/docs`.
 
 | Setting | Effect |
 |---|---|
-| `NANO_API_TOKEN` | When set, every `/v1/*` call needs `Authorization: Bearer <token>`. `EventSource` cannot send headers, so `?access_token=<token>` is also accepted. `/healthz` and `/readyz` are always open. |
+| `NANO_API_TOKEN` | When set, every `/v1/*` call needs `Authorization: Bearer <token>`. `EventSource` cannot send headers, so the plan events stream (and nothing else) also accepts `?access_token=<token>`. `/healthz` and `/readyz` are always open. |
 | `NANO_API_CORS_ORIGINS` | A comma-separated list of browser origins allowed to call the API, e.g. `http://localhost:5173`. Leave it empty for same-origin or server-side callers. |
 | `NANO_API_ROOT_PATH` | A path prefix, for serving the API behind a proxy under `/api`. |
 
@@ -42,6 +42,11 @@ everywhere). Set a token before exposing it through an Ingress or a LAN bind.
 | `GET /v1/plans/{plan_id}` | Snapshot: state, tasks, outputs, errors, `last_sequence` | 200 |
 | `GET /v1/plans/{plan_id}/tasks/{task_id}` | One task | 200 |
 | `GET /v1/plans/{plan_id}/events` | SSE event stream (see below) | 200 `text/event-stream` |
+| `GET /v1/agents?limit=50` | Sub-agents, newest first, with their steps, tokens and reports | 200 |
+| `GET /v1/usage?days=30` | Model calls and tokens: total, by day, source, model and sub-agent | 200 |
+| `GET /v1/schedules?runs=5` | Scheduled tasks with their next run and last reports | 200 |
+| `POST /v1/schedules` | Create or replace one: `name`, `goal` and one of `cron`, `every_minutes`, `at` | 201 |
+| `POST /v1/schedules/{name}/{pause\|resume\|run}`, `DELETE /v1/schedules/{name}` | Control or delete it | 200 |
 | `POST /v1/plans/{plan_id}/cancel` | Cancel the plan. Body `{"reason": "..."}` is optional. | 200 |
 | `POST /v1/plans/{plan_id}/tasks/{task_id}/{pause\|resume\|cancel}` | Control one running task | 200 |
 | `GET /healthz`, `GET /readyz` | Liveness; readiness (whether the runtime is reachable) | 200 / 503 |

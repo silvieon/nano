@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import http.server
+import json
+import os
 import random
 import threading
 
@@ -23,6 +25,15 @@ PAGE = b"""<!doctype html><html><head><title>Static title</title></head><body>
   fetch("http://OTHER/leak").then(() => {}, () => {});
 </script></body></html>"""
 
+FORM = b"""<title>Shop</title><form method="post" action="/order">
+<label>Name <input name="who" placeholder="Jane Doe" value="old"></label><input type="checkbox" name="gift" aria-label="Gift">
+<label for="z">Size</label><select id="z" name="size"><option value="s">Small</option><option value="l">Large</option></select>
+<input type="password" name="pw" placeholder="Password">
+<button>Continue</button></form>
+<button id="d" aria-label="Delete all" onclick="document.title = confirm('Sure?') ? 'deleted' : 'kept'">x</button>
+<button onclick="document.getElementById('more').hidden = false">Show more</button><p id="more" hidden>more text</p>
+<a href="/second" target="_blank">Second</a>"""
+
 
 def _server(host: str, other: str) -> http.server.ThreadingHTTPServer:
     hits: list[str] = []
@@ -37,6 +48,8 @@ def _server(host: str, other: str) -> http.server.ThreadingHTTPServer:
                 body, ctype = PAGE.replace(b"OTHER", other.encode()), "text/html"
             elif self.path == "/second":
                 body, ctype = b"<title>Two</title><p>second page text</p>", "text/html"
+            elif self.path == "/form":
+                body, ctype = FORM, "text/html"
             elif self.path == "/report.csv":
                 if "session=abc" not in (self.headers.get("Cookie") or ""):
                     self.send_response(403)
@@ -57,6 +70,13 @@ def _server(host: str, other: str) -> http.server.ThreadingHTTPServer:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):  # noqa: N802
+            hits.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<title>ordered</title>thank you")
 
     srv = http.server.ThreadingHTTPServer((host, 0), H)
     srv.hits = hits
@@ -161,11 +181,71 @@ async def test_download_uses_browser_cookies(browser):
     assert again["filename"] == "report (2).csv"
 
 
+async def test_click_fill_and_submit(browser, sites):
+    client, url, tmp = browser
+    hits = sites[0].hits
+    await _chromium_or_skip(client, url + "/second")
+    tab = (await client.ok("open", {"url": url + "/form"}))["tab"]
+    snap = await client.ok("snapshot", {"tab": tab})
+    ref = {e["label"]: e["ref"] for e in snap["elements"] + [
+        {"label": link["text"], "ref": link["ref"]} for link in snap["links"]]}
+
+    async def refused(op: str, **args) -> str:
+        state, _, err, _ = await client.call(op, {"site": url, "tab": tab, **args})
+        assert state == "FAILED", (op, args)
+        return err.message
+
+    out = await client.ok("click", {"site": url, "tab": tab, "element": ref["Show more"]})
+    assert "more text" in out["text"] and out["untrusted_content"] is True
+    ref = {e["label"]: e["ref"] for e in out["elements"]} | {link["text"]: link["ref"] for link in out["links"]}
+
+    # What commits to something is not reachable through click or fill.
+    assert "browser.submit" in await refused("click", element=ref["Continue"])     # posts a form
+    assert "browser.submit" in await refused("click", element=ref["Delete all"])   # says so
+    name = {"element": ref["Name"], "value": "Ada"}
+    assert "browser.submit" in await refused("fill", fields=[name], enter=True)
+    assert "passwords" in await refused("fill", fields=[name, {"element": ref["Password"], "value": "x"}])
+    assert "not on https://bank.example" in await refused("click", element=ref["Second"], site="https://bank.example")
+    assert "labelled 'Continue'" in await refused("submit", element=ref["Continue"], label="Next")
+    assert "new snapshot" in await refused("click", element="e999")
+
+    popup = await client.ok("click", {"site": url, "tab": tab, "element": ref["Second"]})
+    assert popup["tab"] != tab and popup["title"] == "Two"
+
+    out = await client.ok("submit", {"site": url, "tab": tab, "element": ref["Delete all"], "label": "Delete all"})
+    assert out["title"] == "deleted" and out["dialog"] == {"text": "Sure?", "answered": "OK"}
+    await client.ok("fill", {"site": url, "tab": tab, "fields": [
+        name, {"element": ref["Gift"], "value": True}, {"element": ref["Size"], "value": "Large"}]})
+    assert not any("who=" in h for h in hits)
+    out = await client.ok("submit", {"site": url, "tab": tab, "element": ref["Continue"], "label": "continue"})
+    assert out["title"] == "ordered" and hits[-1] == "who=Ada&gift=on&size=l&pw="
+
+
+async def test_logins_left_by_nanoctl_are_imported_once(tmp_path, sites):
+    main, _, base = sites
+    logins = tmp_path / "logins.json"
+    logins.write_text(json.dumps([{"name": "session", "value": "abc", "domain": f"{base}.2", "path": "/"}]))
+    os.environ["NANO_BROWSER_LOGINS"] = str(logins)
+    try:
+        d = build_daemon(profile=tmp_path / "p", downloads=tmp_path / "dl", allow_private=f"{base}.2/32",
+                         state_dir=tmp_path / "s")
+    finally:
+        del os.environ["NANO_BROWSER_LOGINS"]
+    async with running(d) as client:
+        url = f"http://{base}.2:{main.server_address[1]}"
+        await _chromium_or_skip(client, url + "/second")
+        assert (await client.ok("download", {"url": url + "/report.csv"}))["bytes"] == 8
+    assert not logins.exists()
+
+
 async def test_address_policy_unit():
     policy = AddressPolicy(_cidrs("192.168.1.0/24"))
     assert await policy.problem("https://93.184.215.14/") is None
     assert await policy.problem("http://192.168.1.1/") is None
     assert "private" in await policy.problem("http://192.168.2.1/")
     assert "private" in await policy.problem("http://[::1]:8080/")
+    for disguised in ("[::ffff:127.0.0.1]", "[::ffff:192.168.2.1]", "[64:ff9b::7f00:1]", "100.64.0.1"):
+        assert "private" in await policy.problem(f"http://{disguised}/"), disguised
+    assert await policy.problem("http://[::ffff:192.168.1.1]/") is None  # allowed in its IPv4 form
     assert "scheme" in await policy.problem("ftp://example.com/")
     assert await policy.problem("data:text/html,hi") is None

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .models import GraphNode
+    from .models import GraphNode, RuntimePlan
     from .validation import ValidationFailure
 
 
@@ -42,8 +42,18 @@ class OperationSpec:
 
     @property
     def effects(self) -> str:
-        """``physical`` / ``destructive`` when declared via ``x-nano-effects``."""
+        """Declared via ``x-nano-effects``; sub-agents get no operation that has any.
+
+        ``physical``: acts on a device. ``external``: acts on a website. Both need the user's yes
+        once per target. ``consequential``: needs it every time. ``persistent``: keeps acting later,
+        so it must not follow from content Nano read. ``destructive``: deletes something.
+        """
         return str(self.input_schema.get("x-nano-effects", ""))
+
+    @property
+    def min_timeout_ms(self) -> int:
+        """How long the operation may legitimately take, when longer than the default task timeout."""
+        return int(self.input_schema.get("x-nano-timeout-ms", 0))
 
 
 _JSON_TYPES: dict[str, tuple[type, ...]] = {
@@ -131,6 +141,7 @@ class ServiceSpec:
 class ToolCatalog:
     def __init__(self, services: Iterable[ServiceSpec]) -> None:
         self.services: dict[str, ServiceSpec] = {s.name: s for s in services}
+        self.must_act = False  # the planner may not reply or ask instead of calling a tool (steps.py)
 
     # -- construction -----------------------------------------------------
 
@@ -170,6 +181,8 @@ class ToolCatalog:
                     schema = json.loads(op.input_schema_json or "{}")
                 except json.JSONDecodeError:
                     schema = {}
+                if schema.get("x-nano-internal"):
+                    continue  # Nano's own bookkeeping, not a tool
                 ops[op.name] = OperationSpec(
                     name=op.name,
                     description=op.description,
@@ -233,6 +246,27 @@ class ToolCatalog:
         return "\n".join(lines).rstrip() + "\n"
 
     # -- validation -------------------------------------------------------
+
+    def without(self, *services: str, effects: bool = True) -> ToolCatalog:
+        """A copy without ``services``, and without operations that have effects unless ``effects``."""
+        return ToolCatalog(
+            ServiceSpec(s.name, {n: o for n, o in s.operations.items() if effects or not o.effects}, s.description)
+            for s in self.services.values() if s.name not in services
+        )
+
+    def only(self, tools: Iterable[str]) -> ToolCatalog:
+        """A copy with just these tools (``service.operation``)."""
+        keep = set(tools)
+        return ToolCatalog(ServiceSpec(s.name, ops, s.description) for s in self.services.values()
+                           if (ops := {n: o for n, o in s.operations.items() if f"{s.name}.{n}" in keep}))
+
+    def extend_timeouts(self, plan: RuntimePlan) -> RuntimePlan:
+        """Planners leave ``timeout_ms`` at 30 s, which would cut off an install. In place."""
+        for t in plan.tasks:
+            op = self.operation(t.service, t.operation)
+            if op is not None:
+                t.timeout_ms = max(t.timeout_ms, op.min_timeout_ms)
+        return plan
 
     def operation(self, service: str, operation: str) -> OperationSpec | None:
         svc = self.services.get(service)

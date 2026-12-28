@@ -14,6 +14,10 @@ other HTTP clients:
     GET  /v1/plans/{id}/events           Server-Sent Events, resumable
     POST /v1/plans/{id}/cancel
     POST /v1/plans/{id}/tasks/{task}/{pause|resume|cancel}
+    GET  /v1/agents                      sub-agents: state, steps, tokens
+    GET  /v1/usage                       model calls and tokens by day, model, source
+    GET  /v1/schedules                   scheduled tasks (POST creates; DELETE /{name})
+    POST /v1/schedules/{name}/{pause|resume|run}
     GET  /v1/services                    deployed daemons and operations
     GET  /healthz, /readyz               probes (no auth)
     GET  /docs, /openapi.json            interactive docs / client codegen
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -49,8 +54,10 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import grpc
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -59,13 +66,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nano.runtime.v1 import runtime_pb2, runtime_pb2_grpc
 from nano.service.v1 import service_pb2
+from nano_rpc import aio_channel
 
+from . import activity
 from .catalog import ToolCatalog
-from .chat import ChatEvent, ChatOptions, normalize_messages, run_chat
+from .chat import ChatEvent, ChatOptions, normalize_messages, record_usage, run_chat, run_plan
 from .compiler import PlanCompileError, compile_execution_graph
 from .llm import LLMClient
-from .models import ExecutionGraph, RuntimePlan
+from .models import ExecutionGraph, RuntimePlan, RuntimeTask
 from .runtime_client import _struct, plan_state_name, task_state_name
+from .usage import Meter, metered, report_plan, usage_plan
 from .validation import validate_execution_graph
 
 log = logging.getLogger("nano.api")
@@ -243,6 +253,17 @@ class PlanSubmission(SubmitOptions):
         return self
 
 
+class ScheduleRequest(BaseModel):
+    """What to do, and exactly one of ``cron``, ``every_minutes`` and ``at``."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=100, description="An existing task with this name is replaced.")
+    goal: str = Field(..., min_length=1, max_length=8000)
+    cron: str | None = Field(None, description="minute hour day month weekday, in the server's local time")
+    every_minutes: int | None = Field(None, ge=5)
+    at: str | None = Field(None, description="Date and time, e.g. 2027-01-31T08:30 (server's local time)")
+
+
 class Reason(BaseModel):
     reason: str = ""
 
@@ -335,13 +356,38 @@ _GRPC_HTTP = {
 }
 
 
-WEB_UI = Path(__file__).with_name("web") / "index.html"
+WEB_UI = Path(__file__).with_name("web")
+WEB_FILES = {"": ("index.html", "text/html"), "app.js": ("app.js", "text/javascript"),
+             "style.css": ("style.css", "text/css")}
+# The console keeps the token in localStorage and sends it as a header. A cookie would also go to
+# every other port of this host, including servers that Nano's own commands may start. What
+# protects localStorage is that no foreign or inline script can run here.
+WEB_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                               "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; "
+                               "require-trusted-types-for 'script'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+}
+_TOOL_HTTP = {"NOT_FOUND": 404, "INVALID_INPUT": 400, "PERMISSION_DENIED": 403}
 LOOPBACK = ("127.0.0.1", "localhost", "::1", "[::1]")
 
 
 def insecure_bind(host: str, token: str | None) -> bool:
     """True when the API would accept unauthenticated requests from the network."""
     return not token and host not in LOOPBACK
+
+
+def local_host_header(host: str) -> bool:
+    """An IP address or a name without a public domain: not something DNS rebinding can produce."""
+    name = urlsplit(f"//{host}").hostname or ""
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return "." not in name or name.endswith((".local", ".localhost", ".lan", ".internal", ".svc", ".cluster.local"))
 
 
 def create_app(
@@ -362,7 +408,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        state.channel = grpc.aio.insecure_channel(
+        state.channel = aio_channel(
             state.runtime_addr,
             options=[("grpc.keepalive_time_ms", 20_000), ("grpc.max_receive_message_length", 64 << 20)],
         )
@@ -386,7 +432,7 @@ def create_app(
         app.add_middleware(
             CORSMiddleware,
             allow_origins=cors_origins,
-            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
             allow_credentials="*" not in cors_origins,
             expose_headers=["Location"],
@@ -402,13 +448,17 @@ def create_app(
 
     def require_auth(request: Request) -> None:
         if not token:
+            # Without a token, being on this machine is the only credential. A web page
+            # must not be able to borrow it by pointing its own domain at 127.0.0.1.
+            if not local_host_header(request.headers.get("host", "")):
+                raise HTTPException(403, "unexpected Host header; set NANO_API_TOKEN to serve other names")
             return
         supplied = ""
         header = request.headers.get("authorization", "")
         if header.lower().startswith("bearer "):
             supplied = header[7:].strip()
-        else:
-            # EventSource cannot set headers; allow the token as a query param.
+        elif request.url.path.endswith("/events"):
+            # EventSource cannot set headers. Elsewhere a token in the URL would only end up in logs.
             supplied = request.query_params.get("access_token", "")
         if not hmac.compare_digest(supplied.encode(), token.encode()):
             raise HTTPException(401, "missing or invalid bearer token", headers={"WWW-Authenticate": "Bearer"})
@@ -434,7 +484,7 @@ def create_app(
 
     if ui is None:
         ui = os.environ.get("NANO_API_UI", "on").strip().lower() not in ("0", "off", "false", "no")
-    if ui and WEB_UI.exists():
+    if ui and WEB_UI.is_dir():
         @app.get("/", include_in_schema=False)
         async def root() -> RedirectResponse:
             return RedirectResponse("ui/", status_code=307)
@@ -443,17 +493,17 @@ def create_app(
         async def ui_bare() -> RedirectResponse:
             return RedirectResponse("ui/", status_code=307)
 
+        @app.get("/ui/{name}", include_in_schema=False)
+        async def ui_file(name: str) -> FileResponse:
+            # Static files; the page authenticates its own API calls with the token the user enters.
+            if name not in WEB_FILES:
+                raise HTTPException(404)
+            file, media_type = WEB_FILES[name]
+            return FileResponse(WEB_UI / file, media_type=media_type, headers=WEB_HEADERS)
+
         @app.get("/ui/", include_in_schema=False)
         async def ui_page() -> FileResponse:
-            # Static page; it authenticates its own API calls with the token the user enters.
-            return FileResponse(WEB_UI, media_type="text/html", headers={
-                "Cache-Control": "no-cache",
-                "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                                           "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                                           "frame-ancestors 'none'",
-                "X-Content-Type-Options": "nosniff",
-                "Referrer-Policy": "no-referrer",
-            })
+            return await ui_file("")
 
     # -- services ------------------------------------------------------------
 
@@ -500,9 +550,10 @@ def create_app(
         except Exception as e:  # noqa: BLE001 - configuration problem, not a client error
             raise HTTPException(503, f"planner not configured: {e}") from e
         catalog = await state.catalog() if body.use_catalog else None
+        meter = Meter()
         try:
             result = await asyncio.to_thread(
-                plan_request, body.request, llm, max_repairs=body.max_repairs, catalog=catalog
+                plan_request, body.request, metered(llm, meter), max_repairs=body.max_repairs, catalog=catalog
             )
         except PlanningError as e:
             return JSONResponse(
@@ -513,6 +564,9 @@ def create_app(
                 },
                 status_code=422,
             )
+        finally:
+            if rows := meter.rows():
+                await record_usage(state.stub, usage_plan(rows, "api"))
         out: dict[str, Any] = {
             "plan_id": None,
             "attempts": result.context.attempts,
@@ -554,10 +608,14 @@ def create_app(
 
     @app.get("/v1/plans", dependencies=auth)
     async def list_plans(
-        limit: int = Query(20, ge=1, le=500), active: bool = False
+        limit: int = Query(20, ge=1, le=500), active: bool = False,
+        background: bool = Query(True, description="Include Nano's own memory lookups and bookkeeping."),
     ) -> dict[str, Any]:
-        resp = await state.stub.ListPlans(runtime_pb2.ListPlansRequest(limit=limit, active_only=active), timeout=10)
-        return {"plans": [plan_json(p) for p in resp.plans]}
+        scan = limit if background else min(limit * 4, 500)
+        resp = await state.stub.ListPlans(runtime_pb2.ListPlansRequest(limit=scan, active_only=active), timeout=10)
+        plans = [plan_json(p) for p in resp.plans
+                 if background or p.labels.get("source") not in activity.BACKGROUND]
+        return {"plans": plans[:limit]}
 
     @app.get("/v1/plans/{plan_id}", dependencies=auth)
     async def get_plan(plan_id: str) -> dict[str, Any]:
@@ -590,6 +648,52 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    # -- sub-agents, usage, schedules ----------------------------------------
+
+    async def tool(service: str, plan: RuntimePlan) -> dict[str, Any]:
+        """Run one small operation and return its output; tool errors become HTTP errors."""
+        if service not in {s.service for s in await state.services()}:
+            raise HTTPException(503, f"the {service} service is not deployed")
+        task = task_json((await run_plan(state.stub, plan, {"source": "usage"}, 20)).tasks[0])
+        if task["output"] is None:
+            err = task["error"] or {"code": "UNAVAILABLE", "message": f"{service} did not answer"}
+            raise HTTPException(_TOOL_HTTP.get(err["code"], 502), err["message"])
+        return task["output"]
+
+    def schedule(operation: str, **arguments: Any) -> RuntimePlan:
+        return RuntimePlan(tasks=[RuntimeTask(id="schedule", service="schedule", operation=operation,
+                                              arguments=arguments, timeout_ms=15_000)])
+
+    @app.get("/v1/agents", dependencies=auth)
+    async def list_agents(
+        limit: int = Query(50, ge=1, le=200), scan: int = Query(400, ge=1, le=2000, description="Plans to look at.")
+    ) -> dict[str, Any]:
+        """Sub-agents, newest first, each with the steps it has taken so far."""
+        resp = await state.stub.ListPlans(runtime_pb2.ListPlansRequest(limit=scan), timeout=20)
+        found = await asyncio.to_thread(lambda: activity.agents([plan_json(p) for p in resp.plans]))
+        return {"agents": found[:limit]}
+
+    @app.get("/v1/usage", dependencies=auth)
+    async def usage(days: int = Query(30, ge=1, le=366)) -> dict[str, Any]:
+        """Model calls and tokens of the last ``days`` days."""
+        return await tool("memory", report_plan(days))
+
+    @app.get("/v1/schedules", dependencies=auth)
+    async def list_schedules(runs: int = Query(5, ge=0, le=30)) -> dict[str, Any]:
+        return await tool("schedule", schedule("list", runs=runs))
+
+    @app.post("/v1/schedules", dependencies=auth, status_code=201)
+    async def create_schedule(body: ScheduleRequest) -> dict[str, Any]:
+        return await tool("schedule", schedule("create", **body.model_dump(exclude_none=True)))
+
+    @app.delete("/v1/schedules/{name}", dependencies=auth)
+    async def delete_schedule(name: str) -> dict[str, Any]:
+        return await tool("schedule", schedule("delete", name=name))
+
+    @app.post("/v1/schedules/{name}/{command}", dependencies=auth)
+    async def control_schedule(name: str, command: Literal["pause", "resume", "run"]) -> dict[str, Any]:
+        return await tool("schedule", schedule(command, name=name))
 
     # -- control -------------------------------------------------------------
 
@@ -657,7 +761,7 @@ def create_app(
                     log.exception("chat turn failed")
                     yield f"event: error\ndata: {json.dumps(_turn_error(e))}\n\n".encode()
 
-            return StreamingResponse(sse(), media_type="text/event-stream",
+            return StreamingResponse(_kept_alive(sse()), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
         reply: dict[str, Any] = {}
         errors: list[dict[str, Any]] = []
@@ -714,7 +818,7 @@ def create_app(
                     yield f"data: {json.dumps({'error': _turn_error(e)})}\n\n".encode()
                 yield b"data: [DONE]\n\n"
 
-            return StreamingResponse(sse(), media_type="text/event-stream",
+            return StreamingResponse(_kept_alive(sse()), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
         content, done = "", {}
@@ -723,14 +827,40 @@ def create_app(
                 content = ev.data["content"]
             elif ev.type == "done":
                 done = ev.data
+        used = done.get("usage") or {}
         return {
             "id": completion_id, "object": "chat.completion", "created": created, "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "usage": {"prompt_tokens": used.get("input_tokens", 0), "completion_tokens": used.get("output_tokens", 0),
+                      "total_tokens": used.get("input_tokens", 0) + used.get("output_tokens", 0)},
             "nano": done,
         }
 
     return app
+
+
+async def _kept_alive(stream: AsyncIterator[bytes], every_s: float = 15.0) -> AsyncIterator[bytes]:
+    """``stream`` with a comment whenever it is silent, so that proxies do not cut a long step."""
+    pending: asyncio.Future[bytes] | None = None
+    try:
+        while True:
+            pending = pending or asyncio.ensure_future(anext(stream))
+            done, _ = await asyncio.wait({pending}, timeout=every_s)
+            if not done:
+                yield b": keep-alive\n\n"
+                continue
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                return
+            finally:
+                pending = None
+            yield chunk
+    finally:
+        if pending is not None:  # the client went away
+            pending.cancel()
+            await asyncio.wait({pending})
+        await stream.aclose()
 
 
 async def _sse(
@@ -807,19 +937,13 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
+    load_dotenv()  # before the defaults below read the environment
     parser = argparse.ArgumentParser(prog="nano-api", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--listen", default=os.environ.get("NANO_API_ADDR", "127.0.0.1:8080"))
     parser.add_argument("--runtime", default=os.environ.get("NANO_RUNTIME_ADDR", "127.0.0.1:50050"))
     parser.add_argument("--log-level", default=os.environ.get("NANO_LOG_LEVEL", "info").lower())
     args = parser.parse_args(argv)
-
-    try:
-        from dotenv import load_dotenv
-
-        load_dotenv()
-    except ImportError:
-        pass
     host, _, port = args.listen.rpartition(":")
     token = os.environ.get("NANO_API_TOKEN")
     if insecure_bind(host, token):

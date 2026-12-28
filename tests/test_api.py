@@ -7,6 +7,9 @@ messages. End-to-end behaviour against a real runtime is in
 
 from __future__ import annotations
 
+import asyncio
+import re
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -54,13 +57,26 @@ def test_bearer_token_required_when_configured():
         r = c.get("/v1/plans", headers={"Authorization": "Bearer s3cret"})
         assert r.status_code == 503
         assert r.json()["error"]["code"] == "UNAVAILABLE"
-        # EventSource cannot send headers: query-param token is accepted.
-        assert c.get("/v1/plans?access_token=s3cret").status_code == 503
+        # EventSource cannot send headers: its endpoint, and only that one, takes the token from the URL.
+        assert c.get("/v1/plans/p/events?access_token=s3cret").status_code == 503
+        assert c.get("/v1/plans/p/events?access_token=wrong").status_code == 401
+        assert c.get("/v1/plans?access_token=s3cret").status_code == 401
 
 
 def test_no_token_means_open_api():
     with client(token="") as c:
         assert c.get("/v1/plans").status_code == 503  # auth passed, runtime down
+
+
+@pytest.mark.parametrize(("host", "ok"), [
+    ("127.0.0.1:8080", True), ("[::1]:8080", True), ("localhost:8080", True), ("nano.lan", True),
+    ("evil.example.com", False), ("127.0.0.1.nip.io:8080", False)])
+def test_open_api_rejects_foreign_host_names(host, ok):
+    """DNS rebinding: a web page's own domain resolving to 127.0.0.1."""
+    with client(token="") as c:
+        assert (c.get("/v1/services", headers={"host": host}).status_code != 403) is ok
+    with client(token="s3cret") as c:  # with a token the name does not matter
+        assert c.get("/v1/services", headers={"host": host, "authorization": "Bearer s3cret"}).status_code != 403
 
 
 def test_cors_preflight_for_configured_origin():
@@ -112,6 +128,7 @@ def test_openapi_schema_lists_frontend_routes():
     for p in (
         "/v1/requests", "/v1/plans", "/v1/plans/{plan_id}", "/v1/plans/{plan_id}/events",
         "/v1/plans/{plan_id}/cancel", "/v1/plans/{plan_id}/tasks/{task_id}/{command}", "/v1/services",
+        "/v1/agents", "/v1/usage", "/v1/schedules", "/v1/schedules/{name}", "/v1/schedules/{name}/{command}",
     ):
         assert p in paths, p
 
@@ -170,8 +187,17 @@ def test_web_console_served_without_auth_and_locked_down():
         assert r.status_code == 307 and r.headers["location"] == "ui/"
         page = c.get("/ui/")
         assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
-        assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
-        assert "/v1/chat" in page.text or "v1/chat" in page.text
+        policy = page.headers["content-security-policy"]
+        assert "default-src 'none'" in policy and "script-src 'self'" in policy and "unsafe" not in policy
+        assert "frame-ancestors 'none'" in policy and "require-trusted-types-for 'script'" in policy
+        # The policy blocks inline code, so there must be none.
+        assert not re.search(r"<script(?![^>]*src=)|<style|\son\w+=|\sstyle=", page.text)
+        script = c.get("/ui/app.js")
+        assert script.headers["content-type"].startswith("text/javascript") and "v1/chat" in script.text
+        assert "innerHTML" not in script.text.replace("no innerHTML", "")
+        assert c.get("/ui/style.css").headers["content-type"].startswith("text/css")
+        for other in ("index.html", "..%2fapi.py", "app.js.map"):
+            assert c.get(f"/ui/{other}").status_code == 404, other
         assert c.get("/v1/services").status_code == 401  # the page is public, the API is not
 
 
@@ -187,3 +213,29 @@ def test_api_refuses_lan_bind_without_token(monkeypatch):
     with pytest.raises(SystemExit) as e:
         api.main(["--listen", "0.0.0.0:0"])
     assert e.value.code == 2
+
+
+def test_silent_streams_are_kept_alive_and_closed():
+    closed = []
+
+    async def slow():
+        try:
+            yield b"a"
+            await asyncio.sleep(0.12)
+            yield b"b"
+            await asyncio.sleep(60)
+        finally:
+            closed.append(True)
+
+    async def main():
+        out = []
+        stream = api._kept_alive(slow(), every_s=0.05)
+        async for chunk in stream:
+            out.append(chunk)
+            if out.count(b": keep-alive\n\n") >= 4:
+                break
+        await stream.aclose()
+        return out
+
+    out = asyncio.run(main())
+    assert [c for c in out if not c.startswith(b":")] == [b"a", b"b"] and closed == [True]

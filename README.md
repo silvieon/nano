@@ -52,7 +52,7 @@ The stack has two halves that can run together or separately:
 | Group | What runs | Start it alone |
 |---|---|---|
 | `model` | the harnessed model: **nano-runtime** (scheduler, routing, event store) and **nano-api** (LLM planner, chat, HTTP/SSE API) | `./nanoctl up model -d` |
-| `tools` | the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser (pronsole with `--with-pronsole`) | `./nanoctl up tools -d` |
+| `tools` | the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser, shell, agents, schedule (pronsole with `--with-pronsole`) | `./nanoctl up tools -d` |
 
 Every command takes `--target local|docker|k8s`; the default is `local`
 (supervised child processes on this machine). For example,
@@ -66,7 +66,7 @@ Once it's up, a frontend talks to **one HTTP endpoint**,
 to use it (chat, streaming, the device workflow, plans, auth), and
 [docs/openapi.json](docs/openapi.json) is the machine-readable contract for
 generating clients. Interactive docs are served at `/docs`, and a built-in
-web console (chat, device questions, tool activity) is served at `/`.
+web console (chat, sub-agents, scheduled tasks, usage) is served at `/`.
 
 ### Dedicated server (an agent PC)
 
@@ -76,7 +76,7 @@ on your network and started at boot:
 ```bash
 ./nanoctl setup
 ./nanoctl server setup        # listen on the LAN, generate NANO_API_TOKEN (written to .env)
-./nanoctl server install      # start at boot: systemd on Linux, Task Scheduler on Windows (admin/sudo)
+./nanoctl server install      # start at boot as a user of its own (needs admin/sudo)
 ./nanoctl server info         # URLs, the token, and a sign-in link for browsers
 ```
 
@@ -108,7 +108,7 @@ nano-runtime  SubmitPlan returns immediately ("set and forget")
    ├─ call plane: service registry, durable-object routing, re-attach
    └─ event store: append-only log + plan/task snapshots (crash recovery)
         ↓ gRPC ToolService
-tool daemons (durable objects): filesystem · web-search · document · codegen · memory · network · printing · browser · pronsole
+tool daemons (durable objects): filesystem · web-search · document · codegen · memory · network · printing · browser · shell · agents · schedule · pronsole
 ```
 
 What works today:
@@ -136,7 +136,13 @@ What works today:
     (IPP, PJL, HTTP, Moonraker, OctoPrint, SSH, UPnP) and read-only queries.
   - printing: IPP and raw/JetDirect.
   - browser: headless Chromium (Playwright) with a persistent profile: renders JavaScript pages,
-    uses sites you signed in to (`nanoctl browser login`), screenshots, downloads. Read-only.
+    uses sites you signed in to (`nanoctl browser login`), screenshots, downloads. It can click, fill in and submit
+    forms, after you allow the site and approve each step that commits to something.
+  - shell: terminal commands without admin rights, confined to a directory of
+    Nano's own (the *space*) where it can install software. They cannot change Nano.
+  - agents: sub-agents that look up how to do something, install what is
+    missing, do it, verify it and remember how.
+  - schedule: jobs that run later or regularly, each done by a sub-agent.
   - PronsoleD printer adapter.
 - **Chat that gets things done.** `POST /v1/chat` (and an OpenAI-compatible
   `/v1/chat/completions`) runs multi-step turns: memory first, then plan,
@@ -175,7 +181,8 @@ checked in under `proto/python` (regenerate with
 python -m venv .venv
 .venv/bin/python -m pip install -e proto/python -e daemons/sdk -e "orchestrator[api]" \
     -e "daemons/filesystem[sftp]" -e daemons/web-search -e daemons/document -e daemons/codegen \
-    -e daemons/pronsole -e daemons/memory -e daemons/network -e daemons/printing -e daemons/browser
+    -e daemons/pronsole -e daemons/memory -e daemons/network -e daemons/printing -e daemons/browser \
+    -e daemons/shell -e daemons/agents -e daemons/schedule
 cargo build --release -p nano-runtime
 ```
 
@@ -203,17 +210,23 @@ Logs and state are in `.nano-state/`.
 |---|---|
 | `http://127.0.0.1:8080` | **nano-api**: HTTP/JSON + Server-Sent Events for frontends ([docs/api-guide.md](docs/api-guide.md)) |
 | `127.0.0.1:50050` | nano-runtime gRPC, used by the `nano` CLI |
-| `127.0.0.1:50060-50066` | tool daemons (only the runtime calls them) |
+| `127.0.0.1:50060-50069` | tool daemons (only the runtime calls them) |
 
 ```bash
-curl -s localhost:8080/v1/chat -H 'content-type: application/json' \
+TOKEN=$(cat .nano-state/run/api.token)       # or NANO_API_TOKEN from .env
+curl -s localhost:8080/v1/chat -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
      -d '{"message": "Search for PETG first-layer tips and save a short report to reports/petg.md"}'
-curl -N localhost:8080/v1/plans/<plan-id>/events     # live SSE; resumable with ?after=N
+curl -N -H "Authorization: Bearer $TOKEN" localhost:8080/v1/plans/<plan-id>/events     # live SSE; resumable with ?after=N
 
 nano services                       # low-level CLI straight to the runtime (gRPC)
 nano run --detach "..."             # set and forget: prints the plan id
 nano watch <plan-id>                # re-attach any time; Ctrl-C does not stop the plan
 ```
+
+The API always wants a token locally, because the commands Nano runs could
+otherwise call it too. `nanoctl up` prints a sign-in link, and `nanoctl chat`
+uses the token by itself. A frontend needs `NANO_API_TOKEN` in `.env`, or the
+generated one. `NANO_SHELL=off` (or `NANO_API_ALLOW_INSECURE=1`) turns this off.
 
 To try the device workflow without hardware, start the dummy LAN
 (`python tests/devices/dummy_devices.py`), copy the network settings it
@@ -232,18 +245,20 @@ is on `127.0.0.1:8080` and the runtime on `127.0.0.1:50050`. See
 
 ### Kubernetes (`--target k8s`)
 
-`./nanoctl up --target k8s` builds the three images and applies the manifests.
+`./nanoctl up --target k8s` builds the images and applies the manifests.
 By hand:
 
 ```bash
-# 1. Build the three images and make them pullable by the cluster
+# 1. Build the images and make them pullable by the cluster
 docker build -f deploy/docker/runtime.Dockerfile -t nano/runtime:0.2.0 .
 docker build -f deploy/docker/daemons.Dockerfile -t nano/daemons:0.2.0 .
 docker build -f deploy/docker/api.Dockerfile     -t nano/api:0.2.0 .
-#    kind:      kind load docker-image nano/runtime:0.2.0 nano/daemons:0.2.0 nano/api:0.2.0 nano/browser:0.2.0
+docker build -f deploy/docker/browser.Dockerfile -t nano/browser:0.2.0 .
+docker build -f deploy/docker/shell.Dockerfile   -t nano/shell:0.2.0 .
+#    kind:      kind load docker-image nano/runtime:0.2.0 nano/daemons:0.2.0 nano/api:0.2.0 nano/browser:0.2.0 nano/shell:0.2.0
 #    minikube:  minikube image load nano/api:0.2.0   (repeat per image)
 #    registry:  docker tag/push, then in deploy/kubernetes/base:
-#               kustomize edit set image nano/api=<registry>/nano/api:0.2.0   (same for runtime, daemons)
+#               kustomize edit set image nano/api=<registry>/nano/api:0.2.0   (same for the others)
 
 # 2. Namespace and secrets (both optional, both recommended)
 kubectl apply -f deploy/kubernetes/base/namespace.yaml

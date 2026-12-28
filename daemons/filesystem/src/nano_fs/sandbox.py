@@ -45,6 +45,15 @@ class Sandbox:
             p.mkdir(parents=True, exist_ok=True)
             self.roots[name] = p.resolve()
 
+    def _from_root(self, raw: str, root: str) -> str:
+        """``~/x`` and ``<root>/x`` mean ``x``, unless there really is such a directory in the root."""
+        parts = [p for p in raw.replace("\\", "/").split("/") if p]
+        for name in ("~", root):
+            if parts and parts[0] == name and not (self.roots[root] / name).exists():
+                parts = parts[1:]
+                raw = "/".join(parts) or "."
+        return raw
+
     def resolve(self, raw: str, *, write: bool = False) -> ResolvedPath:
         if not isinstance(raw, str) or not raw.strip():
             raise InvalidInput("path must be a non-empty string")
@@ -58,7 +67,7 @@ class Sandbox:
             candidate = self.roots[root] / rel.lstrip("/\\")
         else:
             root = self.config.default_root
-            candidate = self.roots[root] / raw
+            candidate = self.roots[root] / self._from_root(raw, root)
 
         resolved = candidate.resolve()
         matched = None
@@ -68,7 +77,8 @@ class Sandbox:
                 break
         if matched is None:
             raise PermissionDenied(
-                f"path {raw!r} is outside the configured roots {sorted(self.roots)}"
+                f"path {raw!r} is outside the configured roots {sorted(self.roots)}; "
+                "use a path relative to the workspace, such as 'report.txt'"
             )
         if write and matched in self.config.read_only_roots:
             raise PermissionDenied(f"root {matched!r} is read-only")

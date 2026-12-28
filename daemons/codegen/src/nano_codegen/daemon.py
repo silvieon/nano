@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import tomllib
 from typing import Any
 
@@ -105,6 +106,7 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
             },
             {"role": "user", "content": args["spec"] + (f"\n\nContext:\n{context}" if context else "")},
         ]
+        started = time.monotonic()
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120)) as client:
                 r = await client.post(
@@ -118,9 +120,13 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
             raise Transient(f"model endpoint returned {r.status_code}")
         if r.status_code >= 400:
             raise InvalidInput(f"model endpoint returned {r.status_code}: {r.text[:200]}")
-        content = r.json()["choices"][0]["message"]["content"]
+        body = r.json()
+        content = body["choices"][0]["message"]["content"]
         code = strip_fences(content if isinstance(content, str) else "")
-        result = {"language": args["language"], "code": code}
+        used = body.get("usage") or {}
+        result = {"language": args["language"], "code": code, "usage": {
+            "model": st.model, "seconds": round(time.monotonic() - started, 2),
+            "prompt_tokens": used.get("prompt_tokens") or 0, "completion_tokens": used.get("completion_tokens") or 0}}
         if args["language"].lower() in ("python", "py", "json", "toml"):
             result["check"] = check_code(code, args["language"])
         return result
@@ -160,7 +166,7 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
         if isinstance(code, dict):  # output of `generate` via {"ref": ...}
             code = code.get("code", "")
         timeout = min(float(args.get("timeout_s") or st.run_timeout_s), st.run_timeout_s)
-        with tempfile.TemporaryDirectory(prefix="nano-codegen-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="nano-codegen-", ignore_cleanup_errors=True) as tmp:
             script = os.path.join(tmp, "main.py")
             with open(script, "w", encoding="utf-8") as f:
                 f.write(code)
@@ -170,7 +176,7 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")},
+                env={k: os.environ.get(k, "") for k in ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "PROGRAMDATA")},
             )
             try:
                 out, err = await asyncio.wait_for(

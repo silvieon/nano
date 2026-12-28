@@ -10,11 +10,13 @@
 // `tonic::Status` is large; returning it by value is the tonic convention.
 #![allow(clippy::result_large_err)]
 
+pub mod auth;
 pub mod config;
 pub mod executor;
 pub mod registry;
 pub mod routing;
 
+pub use auth::InternalAuth;
 pub use config::{RuntimeConfig, ServiceConfig, StatefulSetRef};
 pub use executor::GrpcExecutor;
 pub use registry::{Registry, ServiceRecord, ServiceSource};

@@ -5,7 +5,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use nano_call_plane::RuntimeConfig;
+use nano_call_plane::{InternalAuth, RuntimeConfig};
 use nano_proto::runtime::runtime_service_server::RuntimeServiceServer;
 use nano_runtime::{service::RuntimeApi, Runtime};
 use tonic::transport::Server;
@@ -90,7 +90,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .tcp_nodelay(true)
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
         .add_service(health_service)
-        .add_service(RuntimeServiceServer::new(RuntimeApi { runtime }))
+        .add_service(RuntimeServiceServer::with_interceptor(
+            RuntimeApi { runtime },
+            InternalAuth::from_env().server(),
+        ))
         .serve_with_shutdown(addr, shutdown_signal())
         .await?;
 

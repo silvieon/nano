@@ -1,6 +1,6 @@
 # Document daemon (`nano_document`)
 
-Pure transformations with no filesystem access; persist results with the filesystem daemon:
+Transformations. The only files it opens are `file://` ones under `NANO_FS_ROOTS`, and only to read; persist results with the filesystem daemon:
 
 - `compose` builds a Markdown (and/or HTML) report from titled sections. Section
   content can be upstream task outputs: search candidates become link lists,

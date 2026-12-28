@@ -11,6 +11,7 @@ daemon's state directory. Run a single replica: it is the system of record.
 | `preferences` | how the user wants things done (default printer, paper size, units) |
 | `places` | rooms and locations, and what is in them |
 | `procedures` | multi-step procedures that worked or that the user taught |
+| `sites` | websites the user lets Nano act on; only Nano itself writes these |
 | `facts` | other durable facts |
 
 Custom categories are allowed (lowercase, `[a-z0-9_-]`).
@@ -25,6 +26,9 @@ Custom categories are allowed (lowercase, `[a-z0-9_-]`).
   address finds the device). `where` filters on exact data fields, e.g.
   `{"kind": "printer"}`.
 - `get`, `forget`, `categories`.
+- `confirm` records the user's permission. Only the orchestrator may call it.
+- `usage_add`, `usage_report`: the model calls and tokens behind `GET /v1/usage`,
+  kept in a table of their own, by day, source, model and sub-agent.
 
 The orchestrator calls `recall` at the start of every chat turn, before any
 planning ("memory first").

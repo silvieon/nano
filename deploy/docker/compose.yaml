@@ -9,6 +9,10 @@
 # settings, NANO_API_TOKEN, NANO_API_CORS_ORIGINS); see deploy/docker/README.md.
 name: nano
 
+# Shared by Nano's own processes. The commands Nano runs share a network with the
+# runtime, and this keeps them from calling it. nanoctl generates one.
+x-internal-token: &internal-token ${NANO_INTERNAL_TOKEN:?start with nanoctl up --target docker, or set a random value}
+
 x-daemon: &daemon
   image: nano/daemons:0.2.0
   build: { context: ../.., dockerfile: deploy/docker/daemons.Dockerfile }
@@ -20,11 +24,13 @@ services:
     build: { context: ../.., dockerfile: deploy/docker/runtime.Dockerfile }
     restart: unless-stopped
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_RUNTIME_CONFIG: /etc/nano/runtime.toml
     volumes:
       - ./runtime.compose.toml:/etc/nano/runtime.toml:ro
       - runtime-state:/var/lib/nano
     ports: ["127.0.0.1:50050:50050"]
+    networks: [default, commands]
 
   api:
     image: nano/api:0.2.0
@@ -37,6 +43,7 @@ services:
     # NANO_API_TOKEN and NANO_API_CORS_ORIGINS come from .env (not set here:
     # `environment` would override the env_file values).
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_API_ADDR: 0.0.0.0:8080
       NANO_RUNTIME_ADDR: runtime:50050
       # 0.0.0.0 is inside the container; the port is published on NANO_API_BIND
@@ -49,6 +56,7 @@ services:
     <<: *daemon
     command: ["-m", "nano_fs"]
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50060
       NANO_FS_ROOTS: workspace=/data/workspace
       NANO_FS_ALLOW_PUSH: "false"
@@ -64,14 +72,18 @@ services:
       - path: ../../.env
         required: false
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50061
     volumes: [web-state:/var/lib/nano]
 
   document:
     <<: *daemon
     command: ["-m", "nano_document"]
-    environment: { NANO_DAEMON_ADDR: 0.0.0.0:50062 }
-    volumes: [doc-state:/var/lib/nano]
+    environment:
+      NANO_INTERNAL_TOKEN: *internal-token
+      NANO_DAEMON_ADDR: 0.0.0.0:50062
+      NANO_FS_ROOTS: workspace=/data/workspace
+    volumes: [doc-state:/var/lib/nano, workspace:/data/workspace:ro]
 
   codegen:
     <<: *daemon
@@ -82,6 +94,7 @@ services:
       - path: ../../.env
         required: false
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50063
       NANO_CODEGEN_ALLOW_RUN: "false"
     volumes: [codegen-state:/var/lib/nano]
@@ -90,6 +103,7 @@ services:
     <<: *daemon
     command: ["-m", "nano_memory"]
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50064
     volumes: [memory-state:/var/lib/nano]
 
@@ -97,6 +111,7 @@ services:
     <<: *daemon
     command: ["-m", "nano_network"]
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50065
       NANO_NET_ALLOWED: ${NANO_NET_ALLOWED:-auto}
     volumes: [network-state:/var/lib/nano]
@@ -105,6 +120,7 @@ services:
     <<: *daemon
     command: ["-m", "nano_printing"]
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50066
     volumes: [printing-state:/var/lib/nano]
 
@@ -114,6 +130,7 @@ services:
     build: { context: ../.., dockerfile: deploy/docker/browser.Dockerfile }
     command: ["-m", "nano_browser"]
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50067
       NANO_BROWSER_PROFILE: /var/lib/nano/profile
       NANO_BROWSER_DOWNLOADS: /data/workspace/downloads
@@ -121,14 +138,60 @@ services:
     shm_size: 1gb   # Chromium needs more than Docker's 64 MB /dev/shm
     volumes: [browser-state:/var/lib/nano, workspace:/data/workspace]
 
+  # The container is the sandbox (deploy/docker/shell.Dockerfile). Commands get the
+  # internet, the workspace and /space; of Nano they can reach only the runtime's
+  # port, which wants the internal token.
+  shell:
+    <<: *daemon
+    image: nano/shell:0.2.0
+    build: { context: ../.., dockerfile: deploy/docker/shell.Dockerfile }
+    command: ["-m", "nano_shell"]
+    environment:
+      NANO_INTERNAL_TOKEN: *internal-token
+      NANO_DAEMON_ADDR: 0.0.0.0:50068
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 1024
+    networks: [commands]
+    volumes: [shell-state:/var/lib/nano, space:/space, workspace:/data/workspace]
+
+  agents:
+    <<: *daemon
+    command: ["-m", "nano_agents"]
+    env_file:   # the planner's NANO_LLM_* settings
+      - path: ../../.env
+        required: false
+    environment:
+      NANO_INTERNAL_TOKEN: *internal-token
+      NANO_DAEMON_ADDR: 0.0.0.0:50069
+      NANO_AGENTS_RUNTIME_ADDR: runtime:50050
+    volumes: [agents-state:/var/lib/nano]
+
+  schedule:
+    <<: *daemon
+    command: ["-m", "nano_schedule"]
+    environment:
+      NANO_INTERNAL_TOKEN: *internal-token
+      NANO_DAEMON_ADDR: 0.0.0.0:50071
+      NANO_SCHEDULE_RUNTIME_ADDR: runtime:50050
+      TZ: ${TZ:-UTC}   # scheduled times are in this time zone
+    volumes: [schedule-state:/var/lib/nano]
+
   pronsole:
     <<: *daemon
     command: ["-m", "nano_pronsole"]
     profiles: [printer]
     environment:
+      NANO_INTERNAL_TOKEN: *internal-token
       NANO_DAEMON_ADDR: 0.0.0.0:50070
       NANO_PRONSOLE_ADDR: tcp://host.docker.internal:7070
     volumes: [pronsole-state:/var/lib/nano]
+
+networks:
+  default: {}
+  commands: {}
 
 volumes:
   runtime-state: {}
@@ -142,3 +205,7 @@ volumes:
   network-state: {}
   printing-state: {}
   browser-state: {}
+  shell-state: {}
+  space: {}
+  agents-state: {}
+  schedule-state: {}

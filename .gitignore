@@ -14,5 +14,6 @@ build/
 tests/results/
 .ruff_cache/
 .nano-state/
+.nano-space/
 /workspace/
 *.part

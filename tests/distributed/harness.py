@@ -17,6 +17,7 @@ from pathlib import Path
 
 import grpc
 
+import nano_rpc
 import support
 from nano.service.v1 import service_pb2, service_pb2_grpc
 
@@ -31,9 +32,13 @@ PYTHONPATH = os.pathsep.join(
         "daemons/pronsole/src",
         "daemons/document/src",
         "daemons/codegen/src",
-"daemons/memory/src",
-"daemons/network/src",
-"daemons/printing/src",
+        "daemons/memory/src",
+        "daemons/network/src",
+        "daemons/printing/src",
+        "daemons/browser/src",
+        "daemons/shell/src",
+        "daemons/agents/src",
+        "daemons/schedule/src",
         "orchestrator/src",
         "tests/distributed",
     )
@@ -67,7 +72,7 @@ def wait_grpc(port: int, timeout: float = 20.0, describe: bool = True) -> None:
     last: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            with grpc.insecure_channel(f"127.0.0.1:{port}") as ch:
+            with nano_rpc.channel(f"127.0.0.1:{port}") as ch:
                 grpc.channel_ready_future(ch).result(timeout=1)
                 if describe:
                     service_pb2_grpc.ToolServiceStub(ch).Describe(service_pb2.DescribeRequest(), timeout=2)

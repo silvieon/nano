@@ -19,6 +19,14 @@ pytest -q tests -m "not distributed"   # skip multi-process cluster tests
 | `fixtures/scheduling/` | `.md` request + `.json` deterministic ExecutionGraph pairs |
 | `fixtures/executiongraph/` | real-LLM observation corpus (`run_case.py --all-executiongraph`) |
 
+The console and website tests (`distributed/test_console.py`,
+`distributed/test_websites.py`, `daemons/test_browser.py`) drive a real Chromium.
+
+| Variable | |
+|---|---|
+| `NANO_TEST_BIN` | directory with prebuilt `nano-runtime` and `nano-scheduler`, instead of building them |
+| `NANO_TEST_SCREENSHOTS` | directory where the console test saves screenshots of every page |
+
 Rust binaries are built once per test session (`support.py`). Scenarios that
 need scheduler semantics not built yet (any-of/optional dependencies,
 conditional fallback edges, replanning) are tracked as `xfail` in

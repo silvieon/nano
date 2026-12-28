@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nano-schedule-daemon"
+version = "0.1.0"
+description = "Nano scheduled tasks: run a job later or regularly"
+requires-python = ">=3.12"
+dependencies = ["nano-daemon-sdk"]
+
+[project.scripts]
+nano-schedule-daemon = "nano_schedule.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

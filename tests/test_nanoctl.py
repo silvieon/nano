@@ -54,7 +54,7 @@ def test_exposure_problem(env, host, bad):
 
 
 def test_up_refuses_lan_bind_without_token(monkeypatch):
-    monkeypatch.setattr(nanoctl, "base_env", lambda: {})
+    monkeypatch.setattr(nanoctl, "base_env", lambda: {"NANO_SHELL": "off"})
     with pytest.raises(SystemExit):
         nanoctl.local_up("all", _args(api_addr="0.0.0.0:8080", detach=True, service=False))
 
@@ -148,3 +148,153 @@ def test_child_reaper_kills_children_when_supervisor_dies(tmp_path):
         assert not nanoctl.pid_alive(child)
     finally:
         sup.kill()
+
+
+def test_boot_install_runs_the_admin_owned_copy():
+    prefix = Path(r"C:\Program Files\Nano") if nanoctl.IS_WIN else Path("/opt/nano")
+    argv = nanoctl.service_argv(prefix / "python" / "python", _args(), detached=False, root=prefix)
+    assert argv[1] == "-I" and argv[2].startswith(str(prefix))
+    xml = nanoctl.windows_task_xml(argv, r"HOST\me", "boot", prefix)
+    sddl = ET.fromstring(xml.replace('encoding="UTF-16"', "")).find(
+        "t:RegistrationInfo/t:SecurityDescriptor", NS).text
+    assert sddl.startswith("O:BAG:BAD:P") and "(A;;GRGX;;;BU)" in sddl  # users: read and start only
+    assert str(ROOT) not in xml and str(ROOT) not in nanoctl.systemd_unit(argv, "me", "boot", prefix)
+
+
+def test_installed_copy_ignores_the_users_environment(monkeypatch, tmp_path):
+    monkeypatch.setattr(nanoctl, "INSTALLED", {"data": str(tmp_path)})
+    monkeypatch.setattr(nanoctl, "ROOT", tmp_path)
+    (tmp_path / ".env").write_text("NANO_LLM_MODEL=m\n")
+    for name in ("PYTHONPATH", "PYTHONSTARTUP", "OPENSSL_CONF", "LD_PRELOAD", "NANO_LLM_ADAPTER", "NANO_LLM_MODEL"):
+        monkeypatch.setenv(name, "evil")
+    monkeypatch.setenv("PATH", "evil")
+    env = nanoctl.base_env()
+    assert "evil" not in env.values() and env["NANO_LLM_MODEL"] == "m"
+
+
+def test_generated_tokens_are_stable_and_optional(monkeypatch, tmp_path):
+    monkeypatch.setattr(nanoctl, "RUN", tmp_path)
+    monkeypatch.setattr(nanoctl, "base_env", lambda: {})
+    env = nanoctl.local_env()
+    assert len(env["NANO_API_TOKEN"]) > 20 and env["NANO_API_TOKEN"] != env["NANO_INTERNAL_TOKEN"]
+    assert nanoctl.local_env() == env
+    for off in ({"NANO_SHELL": "off"}, {"NANO_API_ALLOW_INSECURE": "1"}):
+        monkeypatch.setattr(nanoctl, "base_env", lambda off=off: dict(off))
+        assert "NANO_API_TOKEN" not in nanoctl.local_env() and nanoctl.local_env()["NANO_INTERNAL_TOKEN"]
+
+
+def test_shell_daemon_gets_no_credentials(monkeypatch):
+    env = nanoctl.shell_env({"NANO_LLM_API_KEY": "k", "NANO_API_TOKEN": "t", "NANO_BRAVE_API_KEY": "b",
+                             "NANO_INTERNAL_TOKEN": "i", "NANO_SPACE": "s"})
+    assert {"NANO_LLM_API_KEY", "NANO_API_TOKEN", "NANO_BRAVE_API_KEY"}.isdisjoint(env)
+    assert env["NANO_INTERNAL_TOKEN"] == "i" and str(nanoctl.STATE) in env["NANO_SHELL_PRIVATE"]
+
+
+def test_writable_probe_reports_an_unlocked_copy(tmp_path):
+    (tmp_path / "config").mkdir()
+    assert str(tmp_path / "config") in nanoctl._protected().writable(tmp_path)
+
+
+def _install_args(**kw) -> argparse.Namespace:
+    return _args(**{"at": "boot", "prefix": None, "as_me": False, "user": "nano", "data": None, **kw})
+
+
+def test_boot_install_has_a_user_of_its_own_by_default():
+    prefix, account, data = nanoctl._install_target(_install_args(), "me")
+    assert account == "nano" and not data.is_relative_to(ROOT) and not data.is_relative_to(prefix)
+    assert nanoctl._install_target(_install_args(as_me=True), "me") == (prefix, None, ROOT)
+    assert nanoctl._install_target(_install_args(at="logon"), "me") == (None, None, ROOT)
+    with pytest.raises(SystemExit):
+        nanoctl._install_target(_install_args(user="Me"), "HOST\\me")
+
+    unit = nanoctl.systemd_unit(["/opt/nano/python"], "nano", "boot", prefix, own_user=True)
+    assert "User=nano" in unit and "ProtectHome=yes" in unit and "UMask=0007" in unit
+    assert "ProtectHome" not in nanoctl.systemd_unit(["x"], "me", "boot", prefix)
+    xml = nanoctl.windows_task_xml(["x"], r"HOST\nano", "boot", prefix, own_user=True)
+    assert "<LogonType>Password</LogonType>" in xml and "<RunLevel>LeastPrivilege</RunLevel>" in xml
+
+
+def test_runtime_config_points_at_the_data_directory(tmp_path):
+    import tomllib
+
+    text = nanoctl.render_runtime_config(ROOT / "config" / "runtime.local.toml", False, tmp_path)
+    assert Path(tomllib.loads(text)["runtime"]["state_dir"]).is_relative_to(tmp_path)
+
+
+@pytest.fixture
+def account():
+    return nanoctl._account()
+
+
+def test_bring_over_copies_what_nano_knows_but_no_links(account, monkeypatch, tmp_path):
+    source, data = tmp_path / "checkout", tmp_path / "data"
+    for part in ("workspace/sub", ".nano-state/daemons/memory", ".nano-state/daemons/browser/profile"):
+        (source / part).mkdir(parents=True)
+    (source / "workspace" / "sub" / "a.txt").write_text("a")
+    (source / ".nano-state" / "daemons" / "memory" / "m.db").write_text("m")
+    (source / ".nano-state" / "daemons" / "browser" / "profile" / "Cookies").write_text("secret")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_text("not for nano")
+    link = source / "workspace" / "link"
+    if nanoctl.IS_WIN:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+    else:
+        link.symlink_to(outside)
+        pytest.skip("needs root to hand the files over")
+    assert account.bring_over(source, data, "nano") == [".nano-state/daemons/memory", "workspace"]
+    copied = sorted(p.relative_to(data).as_posix() for p in data.rglob("*") if p.is_file())
+    assert copied == [".nano-state/daemons/memory/m.db", "workspace/sub/a.txt"]
+
+
+def test_data_directory_of_somebody_else_is_refused(account, tmp_path):
+    """Anyone can create C:\\ProgramData\\Nano first, with a marker in it."""
+    (tmp_path / account.MARKER).write_text('{"account": "nano"}')
+    assert not account.ours(tmp_path)
+    with pytest.raises(account.AccountError):
+        account.prepare(tmp_path, "nano", "me")
+    with pytest.raises(account.AccountError):
+        account.delete_data(tmp_path)
+    assert (tmp_path / account.MARKER).exists()
+    for bad in ("", "a b", "x;y", "Nano$(1)", "-n", "a" * 30):
+        with pytest.raises(account.AccountError):
+            account.ensure(bad, tmp_path, "me")
+
+
+@pytest.mark.skipif(not nanoctl.IS_WIN, reason="PowerShell")
+def test_account_scripts_parse_and_values_are_not_code(account):
+    parse = ("$e = $null; [void][Management.Automation.Language.Parser]::ParseInput($code, [ref]$null, [ref]$e); "
+             "$e.Count")
+    for script in (account._WIN_ENSURE, account._WIN_TASK, account._WIN_REMOVE):
+        assert account._powershell(parse, code=script).strip() == "0"
+    nasty = "a'; \"$(throw 1)\" `n"
+    assert account._powershell("$x", x=nasty).rstrip("\r\n") == nasty
+    with pytest.raises(account.AccountError):
+        account._powershell("throw 'no'")
+
+
+def test_commands_for_an_installed_service_go_to_its_copy(monkeypatch, tmp_path):
+    monkeypatch.setattr(nanoctl, "service_info", lambda: {"account": "nano", "prefix": str(tmp_path), "data": "d"})
+    monkeypatch.setattr(nanoctl, "running_groups", dict)
+    monkeypatch.setattr(nanoctl, "_is_admin", lambda: True)
+    monkeypatch.setattr(nanoctl, "need", lambda t: t)
+    seen = []
+    monkeypatch.setattr(nanoctl.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or argparse.Namespace(returncode=0))
+    assert nanoctl.cmd_logs(_args(target="local", component="api", lines=5, follow=False)) == 0
+    assert seen[0][-4:] == ["logs", "api", "-n", "5"] and str(tmp_path / "tools" / "scripts" / "nanoctl.py") in seen[0]
+    if nanoctl.IS_WIN:
+        monkeypatch.setattr(nanoctl, "_is_admin", lambda: False)
+        with pytest.raises(SystemExit):
+            nanoctl.cmd_space(argparse.Namespace(space_cmd="reset"))
+
+
+def test_kubernetes_gets_a_token_unless_it_has_one(monkeypatch):
+    calls = []
+    monkeypatch.setattr(nanoctl, "run", lambda cmd, **kw: 0)
+    assert nanoctl.k8s_token("kubectl") is None
+    monkeypatch.setattr(nanoctl, "run", lambda cmd, **kw: 1)
+    monkeypatch.setattr(nanoctl, "load_dotenv", lambda p: {})
+    monkeypatch.setattr(nanoctl.subprocess, "run",
+                        lambda cmd, **kw: calls.append((cmd, kw["input"])) or argparse.Namespace(returncode=0))
+    token = nanoctl.k8s_token("kubectl")
+    assert len(token) > 20 and token in calls[0][1] and token not in " ".join(calls[0][0])

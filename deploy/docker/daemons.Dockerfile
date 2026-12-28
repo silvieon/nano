@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app
 COPY proto/python proto/python
 COPY daemons daemons
+COPY orchestrator orchestrator
 RUN pip install \
       ./proto/python \
       ./daemons/sdk \
@@ -18,6 +19,9 @@ RUN pip install \
       ./daemons/memory \
       ./daemons/network \
       ./daemons/printing \
+      ./orchestrator \
+      ./daemons/agents \
+      ./daemons/schedule \
  && useradd --uid 10001 --create-home nano \
  && mkdir -p /var/lib/nano /data/workspace && chown nano /var/lib/nano /data/workspace
 USER 10001

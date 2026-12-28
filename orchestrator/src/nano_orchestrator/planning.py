@@ -246,6 +246,8 @@ def plan_request(
 
         try:
             plan = compile_execution_graph(graph)
+            if catalog is not None:
+                catalog.extend_timeouts(plan)
 
         except PlanCompileError as exc:
             failure = _compiler_failure(exc)

@@ -31,6 +31,8 @@ headless HTTP/JSON + SSE gateway for frontends
 | `graph_utils.py` | shared `{"ref": ...}` walking and O(V+E) cycle detection |
 | `compiler.py` | ExecutionGraph → RuntimePlan |
 | `planning.py` | `plan_request(request, llm, catalog=...)`: generate → validate → repair |
+| `steps.py` | one tool call at a time, for small local models: call schema, prompts, checks on written text |
+| `recipes.py` | how to make a file of a given type (which tool to install, what to run), used with `steps.py` |
 | `catalog.py` | `ToolCatalog`: deployed services/operations, prompt rendering, validation |
 | `llm.py` | `LLMClient` protocol, OpenAI-compatible client, custom adapters |
 | `runtime_client.py` | gRPC client for `nano-runtime` |

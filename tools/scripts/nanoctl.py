@@ -8,16 +8,18 @@
     nanoctl chat ["message"]              chat with Nano through the HTTP API (REPL without a message)
     nanoctl check                         validate configuration
     nanoctl browser login [url]           open the agent's browser profile in a window to sign in to sites
+    nanoctl space path|size|reset         where Nano installs software for itself; reset deletes all of it
     nanoctl server setup|info             dedicated server: listen on the LAN with a token
-    nanoctl server install|uninstall      start Nano at boot (systemd / Windows Task Scheduler)
+    nanoctl server install|uninstall      copy Nano to an admin-owned directory and start it at boot from there,
+                                          as a user of its own (systemd / Windows Task Scheduler)
     nanoctl server start|stop|status      control the installed service
 
 Component groups:
 
     model   the harnessed model: nano-runtime (scheduler, routing, event store)
             + nano-api (LLM planner, chat, HTTP/SSE API)
-    tools   the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser
-            (+ pronsole with --with-pronsole)
+    tools   the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser,
+            shell, agents, schedule (+ pronsole with --with-pronsole)
     all     both (default)
 
 Targets (``--target``, default ``local``):
@@ -36,6 +38,8 @@ Use ``NANO_API_URL`` / ``NANO_API_TOKEN`` to point ``status`` and ``chat`` elsew
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
 import re
@@ -45,6 +49,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -53,7 +58,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-STATE = ROOT / ".nano-state"
+
+
+def _install_info() -> dict:
+    """Set when this is the admin-owned copy made by ``server install`` (see protected_install.py)."""
+    try:
+        return json.loads((ROOT / "install.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+INSTALLED = _install_info()
+DATA = Path(INSTALLED["data"]) if INSTALLED else ROOT  # what must stay writable
+STATE = DATA / ".nano-state"
+SPACE = DATA / ".nano-space"
+WORKSPACE = DATA / "workspace"
 RUN = STATE / "run"
 LOGS = STATE / "logs"
 IS_WIN = os.name == "nt"
@@ -70,10 +89,13 @@ PYTHONPATH = [
     "daemons/web-search/src",
     "daemons/document/src",
     "daemons/codegen/src",
-"daemons/memory/src",
-"daemons/network/src",
-"daemons/printing/src",
+    "daemons/memory/src",
+    "daemons/network/src",
+    "daemons/printing/src",
     "daemons/browser/src",
+    "daemons/shell/src",
+    "daemons/agents/src",
+    "daemons/schedule/src",
     "daemons/pronsole/src",
 ]
 
@@ -90,6 +112,9 @@ EDITABLE_PACKAGES = [
     "daemons/network",
     "daemons/printing",
     "daemons/browser",
+    "daemons/shell",
+    "daemons/agents",
+    "daemons/schedule",
 ]
 
 # name, module, port. Ports match config/runtime.local.toml and compose.
@@ -102,6 +127,9 @@ TOOLS = [
     ("network", "nano_network", 50065),
     ("printing", "nano_printing", 50066),
     ("browser", "nano_browser", 50067),
+    ("shell", "nano_shell", 50068),
+    ("agents", "nano_agents", 50069),
+    ("schedule", "nano_schedule", 50071),
 ]
 PRONSOLE = ("pronsole", "nano_pronsole", 50070)
 RUNTIME_PORT = 50050
@@ -114,6 +142,7 @@ FIREWALL_RULE = "Nano API"
 SERVICE_INFO = STATE / "service.json"
 LOG_MAX_BYTES = int(float(os.environ.get("NANO_LOG_MAX_MB", "20")) * 1024 * 1024)
 LOG_KEEP = 3
+LOGINS = "browser-login.json"     # handed to an installed Nano by `browser login`
 
 
 # -- small utilities ------------------------------------------------------------
@@ -259,11 +288,57 @@ def load_dotenv(path: Path) -> dict[str, str]:
     return out
 
 
+# The installed copy takes nothing else from the user's environment: any program can change
+# that without elevation (HKCU\Environment, ~/.profile), and variables can load code.
+_SAFE_ENV = {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)",
+             "PROGRAMDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+             "USERNAME", "USERDOMAIN", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+             "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ"}
+
+
 def base_env() -> dict[str, str]:
     env = dict(os.environ)
+    if INSTALLED:
+        env = {k: v for k, v in env.items() if k.upper() in _SAFE_ENV}
+        env["PATH"] = (os.path.join(env.get("SYSTEMROOT", r"C:\Windows"), "System32") if IS_WIN
+                       else "/usr/local/bin:/usr/bin:/bin")
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(ROOT / "browsers")
     for k, v in load_dotenv(ROOT / ".env").items():
         env.setdefault(k, v)
     return env
+
+
+def local_secret(name: str) -> str:
+    """A random secret kept in the state directory, which sandboxed commands cannot read."""
+    path = RUN / name
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except OSError:
+        pass
+    RUN.mkdir(parents=True, exist_ok=True)
+    value = secrets.token_urlsafe(24)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(value)
+    return value
+
+
+def shell_enabled(env: dict[str, str]) -> bool:
+    return env.get("NANO_SHELL", "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def local_env() -> dict[str, str]:
+    """``base_env`` plus the secrets that keep the commands Nano runs away from Nano's own ports."""
+    env = base_env()
+    if not env.get("NANO_INTERNAL_TOKEN"):
+        env["NANO_INTERNAL_TOKEN"] = local_secret("internal.token")
+    if not env.get("NANO_API_TOKEN") and shell_enabled(env) and env.get("NANO_API_ALLOW_INSECURE") != "1":
+        env["NANO_API_TOKEN"] = local_secret("api.token")
+    return env
+
+
+def rel(path: Path) -> Path:
+    return path.relative_to(DATA) if path.is_relative_to(DATA) else path
 
 
 def port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.3) -> bool:
@@ -394,7 +469,7 @@ class Child:
         reaper.adopt(self.popen)
         threading.Thread(target=self._pump, args=(self.popen,), name=f"log-{self.name}", daemon=True).start()
         self.started_at = time.monotonic()
-        say(f"  started {self.name:<11} pid={self.popen.pid:<6} log={self.log.relative_to(ROOT)}")
+        say(f"  started {self.name:<11} pid={self.popen.pid:<6} log={rel(self.log)}")
 
     def _pump(self, popen: subprocess.Popen) -> None:
         for chunk in iter(lambda: popen.stdout.read1(65536), b""):
@@ -447,40 +522,55 @@ def runtime_config(args: argparse.Namespace) -> Path:
     Without ``--with-pronsole`` the pronsole adapter is not registered, so the
     runtime does not wait on a daemon that will never answer.
     """
-    import tomllib
 
+    if INSTALLED:  # generated at install time: a file in the state directory could be edited by anyone
+        return ROOT / "config" / "runtime.service.toml"
     source = ROOT / args.config
-    cfg = tomllib.loads(source.read_text(encoding="utf-8"))
-    services = cfg.get("services", {})
-    if not getattr(args, "with_pronsole", False):
-        services.pop("pronsole", None)
-    lines = [f"# generated by nanoctl from {args.config}", "[runtime]"]
-    lines += [f"{k} = {_toml_value(v)}" for k, v in cfg.get("runtime", {}).items()]
-    for name, svc in services.items():
-        lines += ["", f"[services.{name}]"] + [f"{k} = {_toml_value(v)}" for k, v in svc.items()]
     out = STATE / "runtime.generated.toml"
     STATE.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out.write_text(render_runtime_config(source, getattr(args, "with_pronsole", False)), encoding="utf-8")
     return out
 
 
+def render_runtime_config(source: Path, with_pronsole: bool, data: Path = DATA) -> str:
+    import tomllib
+
+    cfg = tomllib.loads(source.read_text(encoding="utf-8"))
+    services = cfg.get("services", {})
+    if not with_pronsole:
+        services.pop("pronsole", None)
+    cfg.setdefault("runtime", {})["state_dir"] = str(data / cfg["runtime"].get("state_dir", ".nano-state/runtime"))
+    lines = [f"# generated by nanoctl from {source.name}", "[runtime]"]
+    lines += [f"{k} = {_toml_value(v)}" for k, v in cfg.get("runtime", {}).items()]
+    for name, svc in services.items():
+        lines += ["", f"[services.{name}]"] + [f"{k} = {_toml_value(v)}" for k, v in svc.items()]
+    return "\n".join(lines) + "\n"
+
+
 def python_for_children() -> str:
+    if INSTALLED:
+        return sys.executable
     py = venv_python()
     return str(py) if py.exists() else sys.executable
 
 
 def build_children(group: str, args: argparse.Namespace) -> list[Child]:
-    env = base_env()
-    env["PYTHONPATH"] = os.pathsep.join(str(ROOT / p) for p in PYTHONPATH)
+    env = local_env()
     env["PYTHONUNBUFFERED"] = "1"
-    py = python_for_children()
+    python = [python_for_children()]
+    if INSTALLED:
+        python += ["-I", "-u"]  # packages are installed; ignore PYTHON* and per-user site-packages
+    else:
+        env["PYTHONPATH"] = os.pathsep.join(str(ROOT / p) for p in PYTHONPATH)
     children: list[Child] = []
 
     if group in ("all", "tools"):
-        workspace = ROOT / "workspace"
-        workspace.mkdir(exist_ok=True)
-        env.setdefault("NANO_FS_ROOTS", f"workspace={workspace}")
-        env.setdefault("NANO_BROWSER_DOWNLOADS", str(workspace / "downloads"))  # visible to filesystem
+        WORKSPACE.mkdir(exist_ok=True)
+        env.setdefault("NANO_SPACE", str(SPACE))
+        env.setdefault("NANO_FS_ROOTS", f"workspace={WORKSPACE};space={env['NANO_SPACE']}")
+        env.setdefault("NANO_BROWSER_DOWNLOADS", str(WORKSPACE / "downloads"))  # visible to filesystem
+        if INSTALLED.get("account"):
+            env.setdefault("NANO_BROWSER_LOGINS", str(DATA / "inbox" / LOGINS))
         tools = TOOLS + ([PRONSOLE] if args.with_pronsole else [])
         for name, module, port in tools:
             e = dict(env)
@@ -497,7 +587,13 @@ def build_children(group: str, args: argparse.Namespace) -> list[Child]:
                     e["NANO_ADVERTISE_ADDR"] = f"http://{args.advertise_host}:{port}"
             else:
                 e.pop("NANO_RUNTIME_ADDR", None)  # registered statically by the runtime config
-            children.append(Child(name, [py, "-m", module], e, port))
+            if name == "shell":
+                e = shell_env(e)
+            elif name == "agents":
+                e.setdefault("NANO_AGENTS_RUNTIME_ADDR", args.register or f"127.0.0.1:{RUNTIME_PORT}")
+            elif name == "schedule":
+                e.setdefault("NANO_SCHEDULE_RUNTIME_ADDR", args.register or f"127.0.0.1:{RUNTIME_PORT}")
+            children.append(Child(name, [*python, "-m", module], e, port))
 
     if group in ("all", "model"):
         e = dict(env)
@@ -508,8 +604,21 @@ def build_children(group: str, args: argparse.Namespace) -> list[Child]:
         e["NANO_RUNTIME_ADDR"] = f"127.0.0.1:{RUNTIME_PORT}"
         e["NANO_API_ADDR"] = args.api_addr or env.get("NANO_API_ADDR", API_ADDR_DEFAULT)
         api_port = int(e["NANO_API_ADDR"].rpartition(":")[2])
-        children.append(Child("api", [py, "-m", "nano_orchestrator.api"], e, api_port))
+        children.append(Child("api", [*python, "-m", "nano_orchestrator.api"], e, api_port))
     return children
+
+
+def shell_env(env: dict[str, str]) -> dict[str, str]:
+    """The shell daemon gets what it needs to confine commands, and no credentials of other components."""
+    out = {k: v for k, v in env.items()
+           if not k.startswith("NANO_") or k.startswith(("NANO_SHELL", "NANO_DAEMON_", "NANO_INTERNAL_"))
+           or k in ("NANO_SPACE", "NANO_INSTANCE", "NANO_LOG_LEVEL", "NANO_RUNTIME_ADDR", "NANO_ADVERTISE_ADDR")}
+    private = [ROOT / ".env", DATA / ".env", STATE]
+    out.setdefault("NANO_SHELL_WORKSPACE", str(WORKSPACE))
+    out["NANO_SHELL_PRIVATE"] = os.pathsep.join(dict.fromkeys(str(p) for p in private))
+    out["NANO_SHELL_HARNESS"] = os.pathsep.join(dict.fromkeys((str(ROOT), str(DATA))))
+    out["NANO_SHELL_HOST_ENV"] = json.dumps(dict(os.environ))
+    return out
 
 
 def supervise(group: str, args: argparse.Namespace) -> int:
@@ -586,6 +695,25 @@ def running_groups() -> dict[str, int]:
     return out
 
 
+def own_user() -> dict | None:
+    """The installed service, if it runs as a user of its own: its files are out of reach from here."""
+    info = service_info()
+    return info if info and info.get("account") and not INSTALLED else None
+
+
+def as_installed(info: dict, *argv: str) -> int:
+    """Run a nanoctl command from the installed copy, with access to its files."""
+    prefix = Path(info["prefix"])
+    cmd = [str(_protected().interpreter(prefix)), "-I", str(prefix / "tools" / "scripts" / "nanoctl.py"), *argv]
+    if IS_WIN:
+        if not _is_admin():
+            die("the installed Nano has a user of its own, so this needs an elevated terminal")
+    else:
+        cmd = [need("sudo"), "-u", info["account"], *cmd]
+    sys.stdout.flush()
+    return subprocess.run(cmd, cwd=prefix).returncode
+
+
 def wait_healthy(group: str, env: dict[str, str], timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     ports = []
@@ -618,7 +746,7 @@ def exposure_problem(env: dict[str, str], host: str) -> str | None:
 
 def local_up(group: str, args: argparse.Namespace) -> int:
     if group in ("all", "model"):
-        env = base_env()
+        env = local_env()
         addr = args.api_addr or env.get("NANO_API_ADDR", API_ADDR_DEFAULT)
         problem = exposure_problem(env, addr.rpartition(":")[0])
         if problem:
@@ -657,12 +785,12 @@ def local_up(group: str, args: argparse.Namespace) -> int:
         proc = subprocess.Popen(argv, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True)
     say(f"nano [{group}] starting in the background (pid {proc.pid}) ...")
-    env = base_env()
+    env = local_env()
     if args.api_addr:
         env["NANO_API_ADDR"] = args.api_addr
     if not wait_healthy(group, env, args.wait):
         if proc.poll() is not None:
-            die(f"failed to start; see {(LOGS / f'nanoctl-{group}.log').relative_to(ROOT)}")
+            die(f"failed to start; see {rel(LOGS / f'nanoctl-{group}.log')}")
         say(f"warning: not healthy after {args.wait:.0f}s; check `nanoctl logs`")
         return 1
     say(f"nano [{group}] is up.")
@@ -679,7 +807,8 @@ def local_down(group: str, timeout: float = 30) -> int:
         say("nothing is running")
         return 0
     for g in targets:
-        (RUN / f"{g}.stop").write_text("stop")
+        with contextlib.suppress(FileExistsError), (RUN / f"{g}.stop").open("x"):
+            pass
     deadline = time.monotonic() + timeout
     for g in targets:
         while pid_alive(active[g]) and time.monotonic() < deadline:
@@ -694,6 +823,8 @@ def local_down(group: str, timeout: float = 30) -> int:
 def print_endpoints(group: str, env: dict[str, str]) -> None:
     if group in ("all", "model"):
         say(f"  API      {api_url(env)}   (interactive docs: {api_url(env)}/docs)")
+        if env.get("NANO_API_TOKEN"):
+            say(f"  sign in  {api_url(env)}/#token={env['NANO_API_TOKEN']}   (keep this link private)")
         say(f"  runtime  127.0.0.1:{RUNTIME_PORT} (gRPC)")
         say("  try:     nanoctl chat \"what tools do you have?\"")
     if group in ("all", "tools"):
@@ -708,8 +839,14 @@ def compose_services(group: str, with_pronsole: bool) -> list[str]:
     return {"all": model + tools, "model": model, "tools": tools}[group]
 
 
+def compose_env() -> None:
+    """compose.yaml requires the internal token; every compose command interpolates it."""
+    os.environ.setdefault("NANO_INTERNAL_TOKEN", base_env().get("NANO_INTERNAL_TOKEN") or local_secret("internal.token"))
+
+
 def docker_up(group: str, args: argparse.Namespace) -> int:
     docker = need("docker")
+    compose_env()
     if group != "tools":
         env = base_env()
         problem = exposure_problem(env, env.get("NANO_API_BIND", "127.0.0.1"))
@@ -730,10 +867,28 @@ def docker_up(group: str, args: argparse.Namespace) -> int:
 
 def docker_down(group: str, args: argparse.Namespace) -> int:
     docker = need("docker")
+    compose_env()
     base = [docker, "compose", "-f", str(COMPOSE), "--profile", "printer"]
     if group == "all":
         return run([*base, "down"])
     return run([*base, "stop", *compose_services(group, True)])
+
+
+def k8s_token(kubectl: str) -> str | None:
+    """Create the API token secret the manifests need, unless the cluster has one. Returns a new token."""
+    if run([kubectl, "-n", "nano", "get", "secret", "nano-api"], stdout=subprocess.DEVNULL,
+           stderr=subprocess.DEVNULL) == 0:
+        return None
+    token = load_dotenv(ROOT / ".env").get("NANO_API_TOKEN") or secrets.token_urlsafe(24)
+    objects = [{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "nano"}},
+               {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "nano-api", "namespace": "nano"},
+                "stringData": {"token": token}}]
+    # Through stdin: arguments are visible to every process.
+    done = subprocess.run([kubectl, "apply", "-f", "-"], text=True,
+                          input=json.dumps({"apiVersion": "v1", "kind": "List", "items": objects}))
+    if done.returncode:
+        die("could not create the secret nano-api with the API token")
+    return token
 
 
 def k8s_up(group: str, args: argparse.Namespace) -> int:
@@ -742,15 +897,20 @@ def k8s_up(group: str, args: argparse.Namespace) -> int:
         die("on Kubernetes the stack is applied as a whole; use `nanoctl up --target k8s`")
     if not args.no_build:
         docker = need("docker")
-        for name in ("runtime", "daemons", "api", "browser"):
+        for name in ("runtime", "daemons", "api", "browser", "shell"):
             if run([docker, "build", "-f", f"deploy/docker/{name}.Dockerfile", "-t", f"nano/{name}:{VERSION}", "."]):
                 die(f"docker build nano/{name} failed")
         say("images built; make sure the cluster can pull them (push, or kind/minikube image load)")
+    token = k8s_token(kubectl)
     code = run([kubectl, "apply", "-k", str(KUSTOMIZE)])
     if code == 0 and args.detach is not False:
         run([kubectl, "-n", "nano", "rollout", "status", "statefulset/nano-runtime", "--timeout=180s"])
         run([kubectl, "-n", "nano", "rollout", "status", "deploy/nano-api", "--timeout=180s"])
         say("reach the API with:  kubectl -n nano port-forward svc/nano-api 8080:8080")
+        if token:
+            say(f"access token:         {token}")
+        else:
+            say("access token:         kubectl -n nano get secret nano-api -o jsonpath='{.data.token}' | base64 -d")
     return code
 
 
@@ -774,6 +934,9 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 def cmd_down(args: argparse.Namespace) -> int:
     if args.target == "local":
+        if own_user() and not running_groups():
+            say("Nano runs as an installed service")
+            return cmd_server_stop(args)
         return local_down(args.group)
     if args.target == "docker":
         return docker_down(args.group, args)
@@ -781,8 +944,9 @@ def cmd_down(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    env = base_env()
+    env = local_env()
     if args.target == "docker":
+        compose_env()
         return run([need("docker"), "compose", "-f", str(COMPOSE), "--profile", "printer", "ps"])
     if args.target == "k8s":
         return run([need("kubectl"), "-n", "nano", "get", "pods,svc,pvc", "-o", "wide"])
@@ -791,7 +955,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     say("supervisors: " + (", ".join(f"{g} (pid {p})" for g, p in active.items()) or "none (local)"))
     info = service_info()
     if info:
-        say(f"service:    installed ({info['manager']}, starts at {info['at']})")
+        account = f", runs as {info['account']}" if info.get("account") else ""
+        say(f"service:    installed ({info['manager']}, starts at {info['at']}{account})")
     rows = [(n, p) for n, _, p in TOOLS + [PRONSOLE]] + [("runtime", RUNTIME_PORT)]
     for name, port in rows:
         say(f"  {name:<11} :{port:<6} {'up' if port_open(port) else 'down'}")
@@ -820,6 +985,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_logs(args: argparse.Namespace) -> int:
     if args.target == "docker":
+        compose_env()
         cmd = [need("docker"), "compose", "-f", str(COMPOSE), "logs", "--tail", str(args.lines)]
         return run(cmd + (["-f"] if args.follow else []) + ([args.component] if args.component else []))
     if args.target == "k8s":
@@ -828,6 +994,9 @@ def cmd_logs(args: argparse.Namespace) -> int:
         cmd = [need("kubectl"), "-n", "nano", "logs", f"{kind}/nano-{name}", "--tail", str(args.lines)]
         return run(cmd + (["-f"] if args.follow else []))
 
+    if (info := own_user()) and not running_groups():
+        return as_installed(info, "logs", *([args.component] if args.component else []), "-n", str(args.lines),
+                            *(["-f"] if args.follow else []))
     files = sorted(LOGS.glob("*.log")) if LOGS.exists() else []
     if args.component:
         files = [f for f in files if f.stem == args.component]
@@ -838,7 +1007,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
         return 0
     for f in files:
         lines = f.read_text(encoding="utf-8", errors="replace").splitlines()[-args.lines:]
-        say(f"==> {f.relative_to(ROOT)} <==")
+        say(f"==> {rel(f)} <==")
         for line in lines:
             say(line)
     if args.follow:
@@ -868,7 +1037,7 @@ def _chat_turn(url: str, token: str | None, history: list[dict[str, str]], show_
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
-        url + "/v1/chat", data=json.dumps({"messages": history, "stream": True}).encode(),
+        url + "/v1/chat", data=json.dumps({"messages": history, "stream": True, "timeout_s": 3500}).encode(),
         headers=headers, method="POST",
     )
     reply: list[str] = []
@@ -886,6 +1055,8 @@ def _chat_turn(url: str, token: str | None, history: list[dict[str, str]], show_
                 data = json.loads(line[6:])
                 if kind == "plan" and show_tasks:
                     steps = ", ".join(f"{t['service']}.{t['operation']}" for t in data["tasks"])
+                    steps += "".join(f"\n  $ {t['arguments'].get('command', '')}" for t in data["tasks"]
+                                     if t["service"] == "shell" and t["operation"] == "run")
                     print(f"{dim}[plan {data['plan_id'][:8]}: {steps}]{reset}", flush=True)
                 elif kind == "task" and show_tasks and data.get("type") == "task_state":
                     st = data["task_state"]["state"]
@@ -910,7 +1081,7 @@ def _chat_turn(url: str, token: str | None, history: list[dict[str, str]], show_
 
 
 def cmd_chat(args: argparse.Namespace) -> int:
-    env = base_env()
+    env = local_env()
     url = (args.api or api_url(env)).rstrip("/")
     token = args.token or env.get("NANO_API_TOKEN") or None
     history: list[dict[str, str]] = []
@@ -940,6 +1111,22 @@ def cmd_chat(args: argparse.Namespace) -> int:
             history.append({"role": "assistant", "content": reply})
 
 
+MIN_CONTEXT = 16384
+
+
+def ollama_context(env: dict[str, str]) -> int | None:
+    """Context length of the planner's model if a local Ollama has it loaded."""
+    base = env.get("NANO_LLM_BASE_URL", "")
+    if "11434" not in base:
+        return None
+    try:
+        loaded = http_json(base.split("/v1")[0] + "/api/ps", None, timeout=2)["models"]
+    except Exception:  # noqa: BLE001 - not running, or not Ollama
+        return None
+    name = env.get("NANO_LLM_MODEL", "")
+    return next((m.get("context_length") for m in loaded if m["name"].split(":")[0] == name.split(":")[0]), None)
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     env = base_env()
     ok = True
@@ -951,7 +1138,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     missing = [k for k in ("NANO_LLM_MODEL",) if provider == "openai-compatible" and not env.get(k)]
     say(f"planner     provider={provider}" + (f"; missing {', '.join(missing)}" if missing else "; configured"))
     ok &= not missing
-    say(f"api auth    {'token set' if env.get('NANO_API_TOKEN') else 'no token (fine on loopback only)'}")
+    context = ollama_context(env)
+    if context and context < MIN_CONTEXT:
+        say(f"            WARNING: Ollama runs the model with a {context}-token context and silently cuts off longer "
+            f"prompts. Restart it with OLLAMA_CONTEXT_LENGTH={MIN_CONTEXT}")
+    generated = "nanoctl generates a token" if shell_enabled(env) else "no token (fine on loopback only)"
+    say(f"api auth    {'token set' if env.get('NANO_API_TOKEN') else generated}")
     addr = env.get("NANO_API_ADDR", API_ADDR_DEFAULT)
     problem = exposure_problem(env, addr.rpartition(":")[0])
     say(f"api listen  {addr}" + (f"  PROBLEM: {problem}" if problem else ""))
@@ -1050,13 +1242,15 @@ def cmd_server_setup(args: argparse.Namespace) -> int:
         "NANO_API_TOKEN": token,
     })
     say(f"updated .env: the API listens on {args.host}:{args.port} and requires a token")
-    say("restart Nano to apply (`nanoctl server start`, or `nanoctl down && nanoctl up -d`)\n")
+    if (service_info() or {}).get("prefix"):
+        say("the installed service has its own copy of .env: rerun `nanoctl server install` elevated to apply\n")
+    else:
+        say("restart Nano to apply (`nanoctl server start`, or `nanoctl down && nanoctl up -d`)\n")
     return cmd_server_info(args)
 
 
 def cmd_server_info(_args: argparse.Namespace) -> int:
-    env = load_dotenv(ROOT / ".env")
-    env = {**env, **{k: v for k, v in os.environ.items() if k.startswith("NANO_API_")}}
+    env = local_env()
     urls = server_urls(env)
     token = env.get("NANO_API_TOKEN", "")
     say("Web console / API:")
@@ -1070,6 +1264,11 @@ def cmd_server_info(_args: argparse.Namespace) -> int:
     else:
         say("\nNo token set: the API is only safe on loopback. Run `nanoctl server setup`.")
     info = service_info()
+    if info and info.get("prefix"):
+        say(f"\nInstalled copy: {info['prefix']} (changing it needs elevation)")
+        if info.get("account"):
+            say(f"Runs as:        {info['account']}, a user of its own that cannot read your files")
+            say(f"Workspace:      {Path(info['data']) / 'workspace'} (put files for Nano here)")
     say(f"\nService: {'installed (' + info['manager'] + ', starts at ' + info['at'] + ')' if info else 'not installed'}")
     return 0
 
@@ -1081,8 +1280,10 @@ def service_info() -> dict | None:
         return None
 
 
-def service_argv(python: Path, args: argparse.Namespace, detached: bool) -> list[str]:
-    argv = [str(python), str(ROOT / "tools" / "scripts" / "nanoctl.py"), "up", "all"]
+def service_argv(python: Path, args: argparse.Namespace, detached: bool, root: Path | None = None) -> list[str]:
+    """``root``: the installed copy, run with ``-I`` so neither the environment nor the user's packages count."""
+    argv = [str(python), *(["-I"] if root else []), str((root or ROOT) / "tools" / "scripts" / "nanoctl.py"),
+            "up", "all"]
     argv += ["-d", "--wait", "300"] if detached else ["--service"]
     if args.with_pronsole:
         argv.append("--with-pronsole")
@@ -1091,7 +1292,7 @@ def service_argv(python: Path, args: argparse.Namespace, detached: bool) -> list
     return argv
 
 
-def systemd_unit(argv: list[str], user: str | None, at: str) -> str:
+def systemd_unit(argv: list[str], user: str | None, at: str, root: Path | None = None, own_user: bool = False) -> str:
     """A systemd unit running the foreground supervisor. ``user`` None = a user unit."""
     def q(a: str) -> str:
         return '"' + a.replace("\\", "\\\\").replace('"', '\\"') + '"' if re.search(r"\s|\"", a) else a
@@ -1108,8 +1309,12 @@ def systemd_unit(argv: list[str], user: str | None, at: str) -> str:
     ]
     if user:
         lines.append(f"User={user}")
+    if own_user:
+        # New files in the workspace are writable for its group. Nothing in the home directories is
+        # Nano's business. (ProtectKernel*/ProtectProc would break the sandbox for commands.)
+        lines += ["UMask=0007", "ProtectHome=yes", "ProtectSystem=full", "PrivateTmp=yes"]
     lines += [
-        f"WorkingDirectory={ROOT}",
+        f"WorkingDirectory={root or ROOT}",
         "Environment=PYTHONUNBUFFERED=1",
         "ExecStart=" + " ".join(q(a) for a in argv),
         # SIGTERM to the supervisor only: it stops the children in order; then SIGKILL leftovers.
@@ -1124,23 +1329,31 @@ def systemd_unit(argv: list[str], user: str | None, at: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def windows_task_xml(argv: list[str], user: str, at: str) -> str:
-    """Task Scheduler definition. ``boot``: S4U at startup, runs without anyone
-    logged in (needs admin to install). ``logon``: when ``user`` logs in."""
+# Only administrators may change the task of an installed copy; other users may read and start it.
+TASK_SDDL = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)"
+
+
+def windows_task_xml(argv: list[str], user: str, at: str, root: Path | None = None, own_user: bool = False) -> str:
+    """Task Scheduler definition. ``boot``: at startup, without anyone logged in
+    (needs admin to install), as ``user`` with a stored password (``own_user``)
+    or without one (S4U). ``logon``: when ``user`` logs in.
+
+    ``root``: the installed copy."""
     from xml.sax.saxutils import escape
 
     command, arguments = argv[0], subprocess.list2cmdline(argv[1:])
     if at == "boot":
         trigger = "<BootTrigger><Enabled>true</Enabled><Delay>PT20S</Delay></BootTrigger>"
-        logon_type = "S4U"
+        logon_type = "Password" if own_user else "S4U"
     else:
         trigger = f"<LogonTrigger><Enabled>true</Enabled><UserId>{escape(user)}</UserId><Delay>PT10S</Delay></LogonTrigger>"
         logon_type = "InteractiveToken"
+    descriptor = f"\n    <SecurityDescriptor>{TASK_SDDL}</SecurityDescriptor>" if root else ""
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Nano agent server (runtime, API, tools). Generated by nanoctl server install.</Description>
-    <URI>\\{TASK_NAME}</URI>
+    <URI>\\{TASK_NAME}</URI>{descriptor}
   </RegistrationInfo>
   <Triggers>{trigger}</Triggers>
   <Principals>
@@ -1171,11 +1384,16 @@ def windows_task_xml(argv: list[str], user: str, at: str) -> str:
     <Exec>
       <Command>{escape(command)}</Command>
       <Arguments>{escape(arguments)}</Arguments>
-      <WorkingDirectory>{escape(str(ROOT))}</WorkingDirectory>
+      <WorkingDirectory>{escape(str(root or ROOT))}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
 """
+
+
+UNPROTECTED_NOTE = ("note: with --at logon the harness runs from this checkout, which your own programs can change. "
+                    "Commands Nano runs still cannot; for a copy that only an administrator can change, "
+                    "use --at boot")
 
 
 def _is_admin() -> bool:
@@ -1198,7 +1416,7 @@ def _windows_user() -> str:
 def _preflight_service(args: argparse.Namespace) -> None:
     if not venv_python().exists():
         die("run `nanoctl setup` first (the service uses .venv)")
-    env = base_env()
+    env = local_env()
     problem = exposure_problem(env, env.get("NANO_API_ADDR", API_ADDR_DEFAULT).rpartition(":")[0])
     if problem:
         die(problem)
@@ -1208,8 +1426,105 @@ def _preflight_service(args: argparse.Namespace) -> None:
         local_down("all")
 
 
+def _protected():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import protected_install
+
+    return protected_install
+
+
+def _account():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import service_account
+
+    return service_account
+
+
+def _service_user() -> str:
+    import getpass
+
+    return _windows_user() if IS_WIN else (os.environ.get("SUDO_USER") or getpass.getuser())
+
+
+def _browsers(user: str) -> Path:
+    if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        return Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+    if IS_WIN:
+        return Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"
+    return Path(f"~{user}").expanduser() / ".cache" / "ms-playwright"
+
+
+def install_copy(args: argparse.Namespace, prefix: Path, user: str, account: str | None, data: Path,
+                 **info: str) -> None:
+    """Put a self-contained copy of Nano in ``prefix`` that only an administrator can change.
+
+    It will run as ``account`` (None: as ``user``) and keep what it writes in ``data``."""
+    pi = _protected()
+    if prefix.is_relative_to(Path(f"~{user.rpartition(chr(92))[2]}").expanduser()):
+        die(f"{prefix} is inside a home directory, whose owner could swap the whole copy; choose another --prefix")
+    if prefix.exists() and not (prefix / pi.MARKER).exists():
+        die(f"{prefix} exists and is not a Nano install; not replacing it")
+    new = prefix.with_name(prefix.name + ".new")
+    if new.exists():
+        shutil.rmtree(new)
+    say(f"copying Nano to {prefix} (a few minutes) ...")
+    token = local_env().get("NANO_API_TOKEN")
+    pi.reserve(new)
+    try:
+        pi.build(ROOT, new, packages=PYTHONPATH, runtime=runtime_binary(True), browsers=_browsers(user),
+                 runtime_toml=render_runtime_config(ROOT / args.config, args.with_pronsole, data),
+                 info={"data": str(data), "account": account, **info})
+        if account and token:  # the token this checkout and its browsers already use
+            set_env_values(new / ".env", {"NANO_API_TOKEN": token})
+        set_private = None
+        if IS_WIN:
+            sys.path.insert(0, str(ROOT / "daemons" / "shell" / "src"))
+            from nano_shell.winlow import PRIVATE, set_label
+
+            def set_private(path: str) -> None:
+                set_label(path, PRIVATE)
+        pi.lock(new, _account().qualified(account) if account else user, set_private)
+        pi.replace(new, prefix)
+    except (OSError, RuntimeError, subprocess.CalledProcessError, shutil.Error) as e:
+        shutil.rmtree(new, ignore_errors=True)
+        die(f"could not install to {prefix}: {e}")
+
+
+def set_up_account(account: str, data: Path, user: str) -> None:
+    """Nano's own user and its data directory, filled from this checkout the first time."""
+    acc = _account()
+    try:
+        acc.ensure(account, data, user)
+        if acc.prepare(data, account, user):
+            say(f"Nano has a user of its own, {account!r}, with its files in {data}")
+            copied = acc.bring_over(ROOT, data, account)
+            if copied:
+                say(f"copied from this checkout: {', '.join(copied)} (the originals stay)")
+    except (acc.AccountError, OSError) as e:
+        die(f"could not set up the user {account!r}: {e}")
+    env = load_dotenv(ROOT / ".env")
+    for key in ("NANO_FS_ROOTS", "NANO_SPACE", "NANO_SHELL_WORKSPACE", "NANO_BROWSER_PROFILE",
+                "NANO_BROWSER_DOWNLOADS"):
+        if env.get(key):
+            say(f"note: .env sets {key}={env[key]}; {account!r} needs permission for that path")
+
+
+def _install_target(args: argparse.Namespace, user: str) -> tuple[Path | None, str | None, Path]:
+    """(prefix, account, data): where the installed copy goes, whom it runs as, where it writes."""
+    if args.at == "logon":
+        return None, None, ROOT
+    prefix = (args.prefix or _protected().default_prefix()).absolute()
+    if args.as_me:
+        return prefix, None, ROOT
+    if user.rpartition("\\")[2].lower() == args.user.lower():
+        die(f"{user} is you; pick another --user, or --as-me to run Nano as yourself")
+    return prefix, args.user, (args.data or _account().default_data()).absolute()
+
+
 def cmd_server_install(args: argparse.Namespace) -> int:
-    env = base_env()
+    if INSTALLED:
+        die(f"run this from the checkout: {INSTALLED.get('source', DATA)}")
+    env = local_env()
     port = int(env.get("NANO_API_ADDR", API_ADDR_DEFAULT).rpartition(":")[2])
     exposed = env.get("NANO_API_ADDR", API_ADDR_DEFAULT).rpartition(":")[0] not in LOOPBACK
     if IS_WIN:
@@ -1222,14 +1537,27 @@ def cmd_server_install(args: argparse.Namespace) -> int:
 
 def _install_systemd(args: argparse.Namespace, port: int, exposed: bool) -> int:
     user_unit = args.at == "logon"
-    import getpass
-
-    unit = systemd_unit(service_argv(venv_python(), args, detached=False),
-                        None if user_unit else (os.environ.get("SUDO_USER") or getpass.getuser()), args.at)
+    user = _service_user()
+    prefix, account, data = _install_target(args, user)
+    python = _protected().interpreter(prefix) if prefix else venv_python()
+    unit = systemd_unit(service_argv(python, args, detached=False, root=prefix),
+                        None if user_unit else account or user, args.at, prefix, own_user=bool(account))
     if args.print:
         print(unit, end="")
         return 0
-    _preflight_service(args)
+    if prefix and user == "root":
+        die("run this as the user who owns this checkout (it asks for sudo itself), not as root")
+    if not (prefix and _is_admin()):  # with sudo, this already ran as the user
+        _preflight_service(args)
+    if prefix and not _is_admin():
+        return run([need("sudo"), str(venv_python()), str(Path(__file__).resolve()), *sys.argv[1:]])
+    if prefix:
+        run(["systemctl", "stop", f"{SERVICE_NAME}.service"], stderr=subprocess.DEVNULL)
+        if account:
+            set_up_account(account, data, user)
+        install_copy(args, prefix, user, account, data)
+    else:
+        say(UNPROTECTED_NOTE)
     STATE.mkdir(parents=True, exist_ok=True)
     staged = STATE / f"{SERVICE_NAME}.service"
     staged.write_text(unit, encoding="utf-8")
@@ -1240,44 +1568,89 @@ def _install_systemd(args: argparse.Namespace, port: int, exposed: bool) -> int:
         ctl = ["systemctl", "--user"]
         steps = [[*ctl, "daemon-reload"], [*ctl, "enable", "--now", f"{SERVICE_NAME}.service"]]
     else:
-        sudo = [] if _is_admin() else [need("sudo")]
-        ctl = [*sudo, "systemctl"]
-        steps = [[*sudo, "install", "-m", "644", str(staged), f"/etc/systemd/system/{SERVICE_NAME}.service"],
-                 [*ctl, "daemon-reload"], [*ctl, "enable", "--now", f"{SERVICE_NAME}.service"]]
+        ctl = ["systemctl"]
+        Path(f"/etc/systemd/system/{SERVICE_NAME}.service").write_text(unit, encoding="utf-8")
+        steps = [[*ctl, "daemon-reload"], [*ctl, "enable", "--now", f"{SERVICE_NAME}.service"]]
         if args.no_sleep:
             steps.append([*ctl, "mask", "sleep.target", "suspend.target", "hibernate.target",
                           "hybrid-sleep.target"])
     for step in steps:
         if run(step):
             die("service install failed at: " + " ".join(step))
-    SERVICE_INFO.write_text(json.dumps({"manager": "systemd-user" if user_unit else "systemd", "at": args.at}))
+    SERVICE_INFO.write_text(json.dumps({"manager": "systemd-user" if user_unit else "systemd", "at": args.at,
+                                        "prefix": str(prefix) if prefix else None, "account": account,
+                                        "data": str(data)}))
+    if prefix:  # written as root into the user's directory
+        shutil.chown(SERVICE_INFO, user)
+        shutil.chown(staged, user)
     if user_unit:
         say("note: run `loginctl enable-linger` so the user service starts at boot without a login")
     if exposed and shutil.which("ufw"):
         say(f"note: if ufw is active, allow the API: sudo ufw allow from <your LAN>/24 to any port {port} proto tcp")
+    if account:
+        say(f"note: log out and in again to get access to {data / 'workspace'} (group {_account().FILES_GROUP})")
     return _after_start()
+
+
+def _installed_at(prefix: Path) -> dict:
+    """install.json of the copy in ``prefix``: written by, and only writable for, an administrator."""
+    try:
+        return json.loads((prefix / _protected().MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def stop_installed_task(info: dict, prefix: Path) -> None:
+    """Stop the service on Windows, first by asking its supervisor to."""
+    if info.get("account"):
+        as_installed({**info, "prefix": prefix}, "down")
+    run(["schtasks", "/End", "/TN", TASK_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _install_windows(args: argparse.Namespace, port: int, exposed: bool) -> int:
     admin = _is_admin()
     if args.at == "boot" and not admin and not args.print:
         die("starting at boot (without a login) needs an elevated terminal: right-click PowerShell → "
-            "Run as administrator, then rerun. Or use `--at logon` (no admin; starts when you log in).")
-    py = venv_python()
+            "Run as administrator, then rerun. Or use `--at logon` (no admin; starts when you log in, "
+            "but the harness stays in this checkout, where your programs can change it).")
+    user = _windows_user()
+    prefix, account, data = _install_target(args, user)
+    py = _protected().interpreter(prefix) if prefix else venv_python()
     if args.at == "logon":
         pyw = py.with_name("pythonw.exe")  # no console window at login
         argv = service_argv(pyw if pyw.exists() else py, args, detached=True)
     else:
-        argv = service_argv(py, args, detached=False)
-    xml = windows_task_xml(argv, _windows_user(), args.at)
+        argv = service_argv(py, args, detached=False, root=prefix)
+    xml = windows_task_xml(argv, _account().qualified(account) if account else user, args.at, prefix,
+                           own_user=bool(account))
     if args.print:
         print(xml, end="")
         return 0
     _preflight_service(args)
     STATE.mkdir(parents=True, exist_ok=True)
-    staged = STATE / "nano-task.xml"
+    registered = False
+    if prefix:
+        fingerprint = hashlib.sha256(xml.encode()).hexdigest()
+        before = _installed_at(prefix)
+        if before:
+            stop_installed_task(before, prefix)
+        if account:
+            set_up_account(account, data, user)
+            # Registering needs a new password, and that costs the account its saved website logins.
+            registered = before.get("task") == fingerprint and not run(
+                ["schtasks", "/Query", "/TN", TASK_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        install_copy(args, prefix, user, account, data, task=fingerprint)
+    else:
+        say(UNPROTECTED_NOTE)
+    # Read by an elevated process, so staged where only an administrator can touch it.
+    staged = (prefix or STATE) / "nano-task.xml"
     staged.write_text(xml, encoding="utf-16")
-    if run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", str(staged), "/F"]):
+    if account and not registered:
+        try:
+            _account().register_task(account, TASK_NAME, staged, TASK_SDDL)
+        except _account().AccountError as e:
+            die(f"could not register the scheduled task: {e}")
+    elif not account and run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", str(staged), "/F"]):
         die("could not register the scheduled task")
     if exposed and admin and not args.no_firewall:
         run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE}"],
@@ -1290,7 +1663,9 @@ def _install_windows(args: argparse.Namespace, port: int, exposed: bool) -> int:
     if args.no_sleep:
         for setting in ("standby-timeout-ac", "hibernate-timeout-ac"):
             run(["powercfg", "/change", setting, "0"])
-    SERVICE_INFO.write_text(json.dumps({"manager": "task-scheduler", "at": args.at}))
+    SERVICE_INFO.write_text(json.dumps({"manager": "task-scheduler", "at": args.at,
+                                        "prefix": str(prefix) if prefix else None, "account": account,
+                                        "data": str(data)}))
     if run(["schtasks", "/Run", "/TN", TASK_NAME]):
         die("registered, but could not start the task; see `nanoctl server status`")
     return _after_start()
@@ -1306,10 +1681,34 @@ def _after_start() -> int:
     return cmd_server_info(argparse.Namespace())
 
 
-def cmd_server_uninstall(args: argparse.Namespace) -> int:
-    info = service_info() or {}
+def remove_copy(prefix: Path) -> None:
+    pi = _protected()
+    if not (prefix / pi.MARKER).exists():
+        say(f"note: {prefix} is not a Nano install; left alone")
+        return
     if IS_WIN:
-        run(["schtasks", "/End", "/TN", TASK_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(prefix)
+    else:
+        run([*([] if _is_admin() else [need("sudo")]), "rm", "-rf", "--", str(prefix)])
+    say(f"removed {prefix}")
+
+
+def cmd_server_uninstall(args: argparse.Namespace) -> int:
+    if INSTALLED:
+        die(f"run this from the checkout: {INSTALLED.get('source', DATA)}")
+    info = service_info() or {}
+    prefix = info.get("prefix")
+    if IS_WIN and (prefix or args.purge) and not _is_admin():
+        die("removing the installed copy needs an elevated terminal")
+    if args.purge and not IS_WIN and not _is_admin():
+        return run([need("sudo"), str(venv_python()), str(Path(__file__).resolve()), *sys.argv[1:]])
+    # What to delete comes from the installed copy, not from a file in this checkout.
+    installed = _installed_at(Path(prefix)) if prefix else {}
+    if IS_WIN:
+        if installed:
+            stop_installed_task(installed, Path(prefix))
+        else:
+            run(["schtasks", "/End", "/TN", TASK_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         local_down("all")
         code = run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
         if _is_admin():
@@ -1324,8 +1723,24 @@ def cmd_server_uninstall(args: argparse.Namespace) -> int:
         run([*sudo, "systemctl", "disable", "--now", f"{SERVICE_NAME}.service"])
         run([*sudo, "rm", "-f", f"/etc/systemd/system/{SERVICE_NAME}.service"])
         code = run([*sudo, "systemctl", "daemon-reload"])
+    if prefix and code == 0:
+        remove_copy(Path(prefix))
     SERVICE_INFO.unlink(missing_ok=True)
     say("service removed" if code == 0 else "service removal reported an error")
+    account = installed.get("account") or (None if installed else args.user)
+    data = Path(installed["data"]) if installed.get("account") else args.data or _account().default_data()
+    if args.purge and account:
+        try:
+            if data.exists():
+                _account().delete_data(data)
+                say(f"deleted {data}")
+            _account().remove(account)
+            say(f"deleted the user {account!r}")
+        except (_account().AccountError, OSError) as e:
+            die(f"could not delete everything: {e}")
+    elif account and data.exists():
+        say(f"kept: the user {account!r} and {data} (memory, workspace, installed software); "
+            "`nanoctl server uninstall --purge` deletes both")
     return code
 
 
@@ -1351,6 +1766,8 @@ def cmd_server_stop(_args: argparse.Namespace) -> int:
     if not info:
         die("no service installed; for a stack started with `nanoctl up`, use `nanoctl down`")
     if IS_WIN:
+        if own_user():
+            return as_installed(info, "down")
         return local_down("all", timeout=60)  # graceful; the task stays registered
     return run([*_systemctl(info), "stop", f"{SERVICE_NAME}.service"])
 
@@ -1369,8 +1786,38 @@ def cmd_server_status(args: argparse.Namespace) -> int:
                 say("  " + line.strip())
     else:
         run([*_systemctl(info), "--no-pager", "--lines", "5", "status", f"{SERVICE_NAME}.service"])
+    if info and info.get("prefix"):
+        if _is_admin():
+            say(f"installed copy: {info['prefix']} (run this without elevation to check that it is locked)")
+        else:
+            found = _protected().writable(Path(info["prefix"]))
+            say(f"installed copy: {info['prefix']}: " + (
+                "WRITABLE WITHOUT ELEVATION: " + ", ".join(found[:5]) if found else "locked (changes need elevation)"))
     say("")
     return cmd_status(argparse.Namespace(target="local"))
+
+
+def cmd_space(args: argparse.Namespace) -> int:
+    if info := own_user():
+        return as_installed(info, "space", args.space_cmd)
+    space = Path(base_env().get("NANO_SPACE") or SPACE)
+    if args.space_cmd == "path":
+        say(str(space))
+        return 0
+    if not space.exists():
+        say(f"{space}: empty")
+        return 0
+    installed = sorted(p.name for p in (space / "opt").glob("*"))
+    size = sum(f.stat(follow_symlinks=False).st_size for f in space.rglob("*") if f.is_file())
+    say(f"{space}: {size / 1e6:.0f} MB; installed: {', '.join(installed) or 'nothing'}")
+    if args.space_cmd == "reset":
+        if not (space / "paths.txt").exists():
+            die(f"{space} does not look like a Nano space; not deleting it")
+        if port_open(next(p for n, _, p in TOOLS if n == "shell")):
+            die("the shell tool is running; `nanoctl down` first")
+        shutil.rmtree(space)  # does not follow links out of the space
+        say("deleted. Procedures in memory may mention software that is gone; Nano reinstalls it when needed.")
+    return 0
 
 
 def browser_profile() -> Path:
@@ -1386,29 +1833,61 @@ def cmd_browser_login(args: argparse.Namespace) -> int:
     which releases the profile; if it is busy, try again in a few minutes.
     """
     py = python_for_children()
-    profile = browser_profile()
+    info = own_user()
+    # Nano's own user has the profile; sign in with an empty one here and hand over the cookies.
+    temporary = tempfile.mkdtemp(prefix="nano-login-") if info else None
+    profile = Path(temporary) / "profile" if temporary else browser_profile()
     profile.mkdir(parents=True, exist_ok=True)
+    cookies = str(Path(temporary) / LOGINS) if temporary else ""
     script = (
-        "import sys\n"
-        "from playwright.sync_api import sync_playwright\n"
+        "import json, os, sys\n"
+        "from playwright.sync_api import Error, sync_playwright\n"
         "with sync_playwright() as p:\n"
         "    ctx = p.chromium.launch_persistent_context(sys.argv[1], headless=False, viewport=None)\n"
         "    page = ctx.pages[0] if ctx.pages else ctx.new_page()\n"
         "    page.goto(sys.argv[2])\n"
         "    print('Sign in, then close the browser window to save.', flush=True)\n"
+        "    cookies = []\n"
         "    while ctx.pages:\n"
-        "        ctx.pages[0].wait_for_event('close', timeout=0)\n"
-        "    ctx.close()\n"
+        "        try:\n"
+        "            if sys.argv[3]:\n"
+        "                cookies = ctx.cookies()\n"
+        "            ctx.pages[0].wait_for_event('close', timeout=1000 if sys.argv[3] else 0)\n"
+        "        except Error:\n"
+        "            pass\n"
+        "    if sys.argv[3]:\n"
+        "        with os.fdopen(os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT, 0o600), 'w') as f:\n"
+        "            json.dump(cookies, f)\n"
+        "    else:\n"
+        "        ctx.close()\n"
     )
     url = args.url if "://" in args.url else "https://" + args.url
-    say(f"opening {url} with the agent's browser profile ({profile})")
-    code = subprocess.run([py, "-c", script, str(profile), url], cwd=ROOT).returncode
+    say(f"opening {url}" + ("" if info else f" with the agent's browser profile ({profile})"))
+    try:
+        code = subprocess.run([py, "-c", script, str(profile), url, cookies], cwd=ROOT).returncode
+        if code == 0 and info:
+            code = hand_over_logins(Path(cookies), info)
+    finally:
+        if temporary:
+            shutil.rmtree(temporary, ignore_errors=True)
     if code:
-        say("could not open the profile. If the browser tool is using it, wait a few minutes "
+        say("could not save the logins." if info else
+            "could not open the profile. If the browser tool is using it, wait a few minutes "
             "(it closes when idle) or stop the tools (`nanoctl down tools`), then retry.")
     else:
         say("saved. Nano's browser tool now uses these logins.")
     return code
+
+
+def hand_over_logins(cookies: Path, info: dict) -> int:
+    """Put exported cookies where the browser tool of the installed Nano picks them up (and deletes them)."""
+    dest = Path(info["data"]) / "inbox" / LOGINS
+    if IS_WIN:
+        shutil.copyfile(cookies, dest)
+        return 0
+    with cookies.open("rb") as f:
+        return subprocess.run([need("sudo"), "-u", info["account"], "sh", "-c", 'umask 077; cat > "$1"', "sh",
+                               str(dest)], stdin=f, cwd="/").returncode
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1477,6 +1956,12 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("url", nargs="?", default="about:blank")
     q.set_defaults(func=cmd_browser_login)
 
+    p = sub.add_parser("space", help="the directory where Nano installs software for itself")
+    ps = p.add_subparsers(dest="space_cmd", required=True)
+    for name, text in (("path", "print its path"), ("size", "what is installed and how big it is"),
+                       ("reset", "delete everything Nano installed")):
+        ps.add_parser(name, help=text).set_defaults(func=cmd_space)
+
     p = sub.add_parser("server", help="run Nano as a dedicated server (LAN access, start at boot)",
                        description="Run Nano as the dedicated server of an agent PC.")
     ss = p.add_subparsers(dest="server_cmd", required=True)
@@ -1490,6 +1975,13 @@ def main(argv: list[str] | None = None) -> int:
     q = ss.add_parser("install", help="start Nano automatically (systemd / Task Scheduler)")
     q.add_argument("--at", choices=("boot", "logon"), default="boot",
                    help="boot: without anyone logged in (needs admin/sudo); logon: when you log in")
+    q.add_argument("--prefix", type=Path, help="where the admin-owned copy goes with --at boot "
+                   "(default: Program Files\\Nano, /opt/nano)")
+    q.add_argument("--user", default="nano", help="the user to create for Nano with --at boot (default: nano)")
+    q.add_argument("--data", type=Path, help="where that user keeps memory, workspace and installed software "
+                   "(default: ProgramData\\Nano, /var/lib/nano)")
+    q.add_argument("--as-me", action="store_true", help="with --at boot, run as you instead: Nano then writes to "
+                   "this checkout, and commands it runs can read your files")
     q.add_argument("--print", action="store_true", help="print the unit/task definition instead of installing")
     q.add_argument("--no-firewall", action="store_true", help="Windows: do not add a firewall rule for the API")
     q.add_argument("--no-sleep", action="store_true", help="also stop the machine from sleeping on AC power")
@@ -1497,6 +1989,9 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--config", default="config/runtime.local.toml")
     q.set_defaults(func=cmd_server_install)
     q = ss.add_parser("uninstall", help="remove the service (and its firewall rule)")
+    q.add_argument("--purge", action="store_true", help="also delete Nano's own user and everything it stored")
+    q.add_argument("--user", default="nano", help=argparse.SUPPRESS)
+    q.add_argument("--data", type=Path, help=argparse.SUPPRESS)
     q.set_defaults(func=cmd_server_uninstall)
     q = ss.add_parser("start", help="start the installed service")
     q.set_defaults(func=cmd_server_start)

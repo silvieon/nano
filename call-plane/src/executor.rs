@@ -36,7 +36,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tonic::{transport::Channel, Code, Status};
 
-use crate::{registry::Registry, routing};
+use crate::{auth::InternalAuth, registry::Registry, routing};
 
 /// Events the call plane surfaces to the runtime while an attempt runs.
 #[derive(Debug, Clone)]
@@ -56,6 +56,7 @@ pub struct GrpcExecutor {
     channels: Mutex<HashMap<String, Channel>>,
     inflight: Mutex<HashMap<String, String>>,
     connect_grace: Duration,
+    auth: InternalAuth,
 }
 
 impl GrpcExecutor {
@@ -65,6 +66,7 @@ impl GrpcExecutor {
             channels: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
             connect_grace,
+            auth: InternalAuth::from_env(),
         }
     }
 
@@ -109,7 +111,8 @@ impl GrpcExecutor {
     }
 
     pub async fn describe(&self, endpoint: &str) -> Result<DescribeResponse, Status> {
-        let mut client = ToolServiceClient::new(self.channel(endpoint)?);
+        let mut client =
+            ToolServiceClient::with_interceptor(self.channel(endpoint)?, self.auth.clone());
         let mut req = tonic::Request::new(DescribeRequest {});
         req.set_timeout(Duration::from_secs(2));
         Ok(client.describe(req).await?.into_inner())
@@ -131,7 +134,8 @@ impl GrpcExecutor {
             .get(execution_key)
             .cloned()
             .ok_or_else(|| Status::failed_precondition("task is not running on any daemon"))?;
-        let mut client = ToolServiceClient::new(self.channel(&endpoint)?);
+        let mut client =
+            ToolServiceClient::with_interceptor(self.channel(&endpoint)?, self.auth.clone());
         let mut req = tonic::Request::new(ControlRequest {
             task_id: execution_key.to_string(),
             command_id: command_id.to_string(),
@@ -281,7 +285,8 @@ impl GrpcExecutor {
         let mut error: Option<TaskError> = None;
 
         loop {
-            let mut client = ToolServiceClient::new(channel.clone());
+            let mut client =
+                ToolServiceClient::with_interceptor(channel.clone(), self.auth.clone());
             let req = ExecuteRequest {
                 task_id: key.to_string(),
                 service: call.service.clone(),

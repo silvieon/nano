@@ -49,6 +49,7 @@ from nano_daemon import (
     Unavailable,
     load_config,
 )
+from nano_daemon.net import is_public
 
 from .extract import extract
 from .providers import PROVIDERS, USER_AGENT, Candidate, Provider
@@ -177,7 +178,7 @@ async def _guard(url: str, allow_private: bool) -> None:
         raise Unavailable(f"cannot resolve {p.hostname}: {e}") from e
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        if not is_public(ip):
             raise PermissionDenied(
                 f"refusing to fetch {p.hostname} ({ip}): private/internal address "
                 "(set fetch.allow_private to permit)",
@@ -277,6 +278,7 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
             "reason": reason,
             "query": query,
             "candidates": merged,
+            "untrusted_content": True,
             "providers": provider_status,
             "cached": False,
         }

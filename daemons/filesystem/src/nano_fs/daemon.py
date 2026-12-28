@@ -25,6 +25,7 @@ from nano_daemon import (
     PermissionDenied,
     TaskContext,
     ToolDaemon,
+    kinds,
     load_config,
 )
 
@@ -250,6 +251,9 @@ def build_daemon(config: FsConfig | None = None, **daemon_kwargs: Any) -> ToolDa
         encoding = args.get("encoding") or "utf-8"
         data = base64.b64decode(content) if encoding == "base64" else content.encode("utf-8")
         mode = args.get("mode") or "overwrite"
+        if encoding == "utf-8" and mode != "append" and (problem := kinds.mismatch(rp.display, data[:kinds.HEAD] or b"-")):
+            raise InvalidInput(f"{problem}: this content is text. Make the file with a program that writes that format, "
+                               "or use another extension.", code="NOT_TEXT")
 
         def do_write() -> None:
             if args.get("make_parents", True):

@@ -1,0 +1,15 @@
+# The workspace: one volume that nano-filesystem, nano-shell, nano-browser (downloads) and
+# nano-document (read-only) mount at /data/workspace, so a file one tool writes is there for the next.
+#
+# ReadWriteOnce means one *node*, not one pod, and every cluster offers it. These
+# pods therefore carry the label nano.dev/workspace and an affinity to each other,
+# which keeps them on one node. With storage that several nodes can mount, an overlay
+# can switch this claim to ReadWriteMany and drop the affinity.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nano-workspace
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: { storage: 20Gi }

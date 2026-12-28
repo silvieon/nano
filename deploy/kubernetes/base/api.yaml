@@ -4,9 +4,9 @@
 # horizontally and needs no PVC. It is the only component a frontend talks
 # to; the runtime and daemons stay cluster-internal.
 #
-# Secrets (optional, referenced by name):
-#   nano-api / token          bearer token required on /v1/* (strongly
-#                             recommended once exposed through an Ingress)
+# Secrets (referenced by name):
+#   nano-api / token          bearer token for /v1/*. Required: without it the pods
+#                             do not start (`nanoctl up --target k8s` creates one)
 #   nano-llm / base-url, model, api-key, provider   planner configuration
 apiVersion: v1
 kind: Service
@@ -52,13 +52,11 @@ spec:
           image: nano/api
           env:
             - { name: NANO_API_ADDR, value: "0.0.0.0:8080" }
-            # The Service is ClusterIP. Create the nano-api secret before exposing it (ingress.example.yaml).
-            - { name: NANO_API_ALLOW_INSECURE, value: "1" }
             - { name: NANO_RUNTIME_ADDR, value: "nano-runtime:50050" }
             # Origins allowed to call the API from a browser (comma-separated).
             - { name: NANO_API_CORS_ORIGINS, value: "" }
             - name: NANO_API_TOKEN
-              valueFrom: { secretKeyRef: { name: nano-api, key: token, optional: true } }
+              valueFrom: { secretKeyRef: { name: nano-api, key: token } }
             - name: NANO_LLM_PROVIDER
               valueFrom: { secretKeyRef: { name: nano-llm, key: provider, optional: true } }
             - name: NANO_LLM_BASE_URL

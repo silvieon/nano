@@ -52,6 +52,7 @@ from google.protobuf import json_format, struct_pb2, timestamp_pb2
 
 from nano.common.v1 import common_pb2
 from nano.service.v1 import service_pb2, service_pb2_grpc
+from nano_rpc import ServerAuth, aio_channel
 
 from . import errors
 from .journal import ExecutionRow, Journal, ObjectStorage
@@ -753,6 +754,7 @@ class ToolDaemon(service_pb2_grpc.ToolServiceServicer):
             log.info("recovered executions: %d resumed, %d failed", resumed, failed)
 
         self._server = grpc.aio.server(
+            interceptors=[ServerAuth()],
             options=[
                 ("grpc.keepalive_time_ms", 20_000),
                 ("grpc.keepalive_permit_without_calls", 1),
@@ -785,7 +787,7 @@ class ToolDaemon(service_pb2_grpc.ToolServiceServicer):
         target = runtime_addr.removeprefix("http://")
         while True:
             try:
-                async with grpc.aio.insecure_channel(target) as ch:
+                async with aio_channel(target) as ch:
                     stub = runtime_pb2_grpc.RuntimeServiceStub(ch)
                     await stub.RegisterService(
                         runtime_pb2.RegisterServiceRequest(

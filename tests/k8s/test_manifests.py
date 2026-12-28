@@ -80,7 +80,8 @@ def test_kustomization_covers_every_manifest():
 def test_all_tool_daemons_are_deployed():
     assert set(DAEMON_SETS) == {
         "nano-filesystem", "nano-web-search", "nano-document", "nano-codegen", "nano-pronsole",
-        "nano-memory", "nano-network", "nano-printing", "nano-browser",
+        "nano-memory", "nano-network", "nano-printing", "nano-browser", "nano-shell", "nano-agents",
+        "nano-schedule",
     }
 
 
@@ -229,6 +230,53 @@ def test_codegen_execution_is_off_and_isolated():
     }
 
 
+def test_commands_are_confined_to_their_pod():
+    sts = DAEMON_SETS["nano-shell"]
+    pod = sts["spec"]["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False
+    assert env(sts)["NANO_SHELL_SANDBOX"] == "container"
+    assert not any("valueFrom" in e for e in container(sts)["env"]), "no secrets where commands run"
+    policy = of_kind("NetworkPolicy")["nano-shell-egress"]["spec"]
+    assert policy["podSelector"]["matchLabels"] == {"app.kubernetes.io/name": "nano-shell"}
+    blocks = [t["ipBlock"] for rule in policy["egress"] for t in rule["to"] if "ipBlock" in t]
+    assert blocks and all({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"} <= set(b["except"])
+                          for b in blocks)
+
+
+WORKSPACE_PODS = {"nano-filesystem": False, "nano-shell": False, "nano-browser": False, "nano-document": True}
+
+
+def test_file_tools_share_one_workspace():
+    """What one tool writes is there for the next: one volume, one path, one node."""
+    claim = next(d for d in DOCS if d["kind"] == "PersistentVolumeClaim")
+    assert claim["metadata"]["name"] == "nano-workspace"
+    users = {name for name, sts in DAEMON_SETS.items()
+             if any(v.get("persistentVolumeClaim", {}).get("claimName") == "nano-workspace"
+                    for v in sts["spec"]["template"]["spec"].get("volumes", []))}
+    assert users == set(WORKSPACE_PODS)
+    for name, read_only in WORKSPACE_PODS.items():
+        template = DAEMON_SETS[name]["spec"]["template"]
+        mount = next(m for m in container(DAEMON_SETS[name])["volumeMounts"] if m["name"] == "workspace")
+        assert mount["mountPath"] == "/data/workspace" and mount.get("readOnly", False) is read_only
+        assert template["metadata"]["labels"]["nano.dev/workspace"] == "true"
+        rule = template["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+        assert rule["topologyKey"] == "kubernetes.io/hostname"
+        assert rule["labelSelector"]["matchLabels"] == {"nano.dev/workspace": "true"}
+        assert template["spec"]["securityContext"]["fsGroup"] == 10001
+    compose = yaml.safe_load((ROOT / "deploy" / "docker" / "compose.yaml").read_text(encoding="utf-8"))["services"]
+    shared = {n for n, s in compose.items() if any(str(v).startswith("workspace:") for v in s.get("volumes", []))}
+    assert {f"nano-{n}" for n in shared} == set(WORKSPACE_PODS)
+
+
+def test_compose_keeps_commands_away_from_the_api():
+    services = yaml.safe_load((COMPOSE / "compose.yaml").read_text())["services"]
+    assert services["shell"]["networks"] == ["commands"]
+    assert [n for n, s in services.items() if "commands" in s.get("networks", [])] == ["runtime", "shell"]
+    assert services["shell"]["read_only"] is True and "env_file" not in services["shell"]
+    for name, service in services.items():
+        assert service["environment"]["NANO_INTERNAL_TOKEN"].startswith("${NANO_INTERNAL_TOKEN:?"), name
+
+
 def test_daemons_only_accept_traffic_from_runtime():
     pol = of_kind("NetworkPolicy")["nano-daemons-ingress"]
     assert pol["spec"]["podSelector"]["matchLabels"] == {"nano.dev/daemon": "true"}
@@ -323,7 +371,9 @@ def test_api_gateway_is_stateless_and_targets_the_runtime_service():
         for v in c["env"] if "valueFrom" in v
     }
     assert secrets == {"nano-api", "nano-llm"}
-    assert all(v["valueFrom"]["secretKeyRef"].get("optional") for v in c["env"] if "valueFrom" in v)
+    optional = {v["name"]: v["valueFrom"]["secretKeyRef"].get("optional", False) for v in c["env"] if "valueFrom" in v}
+    assert optional.pop("NANO_API_TOKEN") is False, "without the token the pod must not start"
+    assert all(optional.values()) and "NANO_API_ALLOW_INSECURE" not in e
 
 
 def test_api_gateway_probes_and_hardening():

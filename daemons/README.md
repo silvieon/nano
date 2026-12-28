@@ -9,11 +9,14 @@ is deliberately not fixed; the Python daemons are built on the durable SDK.
 | [`web-search/`](web-search/) | `nano_websearch` | 50061 | search (multi-provider, FOUND/NONE/AMBIGUOUS), fetch |
 | [`document/`](document/) | `nano_document` | 50062 | compose, render, extract_text, template, save_artifact |
 | [`codegen/`](codegen/) | `nano_codegen` | 50063 | generate, check, run (opt-in) |
-| [`memory/`](memory/) | `nano_memory` | 50064 | categories, remember, remember_many, recall, get, forget |
+| [`memory/`](memory/) | `nano_memory` | 50064 | categories, remember, remember_many, recall, get, forget, usage_add, usage_report |
 | [`network/`](network/) | `nano_network` | 50065 | interfaces, discover, identify, query |
 | [`printing/`](printing/) | `nano_printing` | 50066 | status, **print** (physical effect) |
-| [`browser/`](browser/) | `nano_browser` | 50067 | read, open, snapshot, screenshot, download, tabs, close (headless Chromium; read-only) |
+| [`browser/`](browser/) | `nano_browser` | 50067 | read, open, snapshot, screenshot, download, tabs, close, click, fill, **submit** (headless Chromium) |
+| [`shell/`](shell/) | `nano_shell` | 50068 | run, install, info (terminal commands confined to Nano's space) |
+| [`agents/`](agents/) | `nano_agents` | 50069 | run, status (sub-agents that research, install and do a whole job) |
 | [`pronsole/`](pronsole/) | `nano_pronsole` | 50070 | printers, status, temperature, position, send, print, pause, resume, abort |
+| [`schedule/`](schedule/) | `nano_schedule` | 50071 | create, list, pause, resume, run, delete (jobs that run later or regularly) |
 | [`../tools/echo-daemon`](../tools/echo-daemon) | Rust | 50051 | echo (reference implementation) |
 
 Every daemon runs locally (`python -m <module>`), in a container
@@ -24,6 +27,11 @@ Common environment variables:
 - `NANO_DAEMON_STATE_DIR`: location of the journal and object storage.
 - `NANO_HEARTBEAT_INTERVAL`: seconds between heartbeats.
 - `NANO_RUNTIME_ADDR` and `NANO_ADVERTISE_ADDR` (optional): enable self-registration with the runtime.
+
+- `NANO_INTERNAL_TOKEN`: shared by the runtime, daemons, API and CLI; calls without it are refused. `nanoctl` generates it.
+
+An operation that may take longer than the default 30 s task timeout declares it
+with `"x-nano-timeout-ms"` in its input schema.
 
 ## Side effects and confirmation
 
