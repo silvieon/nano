@@ -101,7 +101,7 @@ _ASKS_RE = re.compile(r"\s*(what|which|who|whose|when|where|why|how|is|are|was|w
 QUESTION_STEPS = 6
 READS = {"browser.open", "browser.read", "browser.snapshot", "browser.screenshot", "filesystem.find", "filesystem.list",
          "filesystem.read", "memory.recall", "network.discover", "network.identify", "network.query", "printing.status",
-         "schedule.list", "agents.status", "shell.info", "shell.run", "web-search.fetch", "web-search.search"}
+         "schedule.list", "agents.status", "servers.list", "servers.status", "servers.look", "servers.logs", "shell.info", "shell.run", "web-search.fetch", "web-search.search"}
 
 
 def only_asks(message: str) -> bool:

@@ -85,7 +85,9 @@ KINDS = {
     "make": "produce a PDF, Word document, picture, chart, audio or video file",
     "schedule": "do something later or regularly; or see or cancel what is scheduled",
     "memory": "remember or recall something the user said",
-    "device": "printers, 3D printers and other devices on the network",
+    "device": "printers, 3D printers and other devices; scanning the network: what is on it, names and addresses",
+    "server": "the user's servers, reached over SSH: are they up, disk space, services, logs, containers, updates; or "
+              "restart, install, change or delete something on one",
     "website": "act on a website in the browser: open, click, fill in, log in",
     "talk": "nothing to do or find out: a greeting, thanks, small talk",
     "other": "anything else, or unclear",
@@ -98,6 +100,7 @@ TOOLS = {
     "schedule": {"schedule.*"},
     "memory": {"memory.*"},
     "device": {"network.*", "printing.*", "pronsole.*", "filesystem.find", "filesystem.list"},
+    "server": {"servers.*", "network.discover"},
     "website": {"browser.*"},
     "talk": set(),
 }

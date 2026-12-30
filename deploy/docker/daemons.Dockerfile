@@ -8,6 +8,7 @@ WORKDIR /app
 COPY proto/python proto/python
 COPY daemons daemons
 COPY orchestrator orchestrator
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*
 RUN pip install \
       ./proto/python \
       ./daemons/sdk \
@@ -22,6 +23,7 @@ RUN pip install \
       ./orchestrator \
       ./daemons/agents \
       ./daemons/schedule \
+      ./daemons/servers \
  && useradd --uid 10001 --create-home nano \
  && mkdir -p /var/lib/nano /data/workspace && chown nano /var/lib/nano /data/workspace
 USER 10001

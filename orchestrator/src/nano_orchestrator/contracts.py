@@ -64,7 +64,7 @@ class HandoffError(RuntimeError):
         self.role, self.problems = role, problems
 
 
-Kind = Literal["web", "machine", "files", "make", "schedule", "memory", "device", "website", "talk", "other"]
+Kind = Literal["web", "machine", "files", "make", "schedule", "memory", "device", "server", "website", "talk", "other"]
 
 
 class Route(Contract):

@@ -56,7 +56,8 @@ Nano was started:
 - `nanoctl server install` runs it as its own user, which cannot open your user
   folder, only files that every user may read.
 - `nanoctl up`, `--as-me` and `--at logon` run it as you, so commands can read
-  everything you can, for example `~/.ssh`.
+  everything you can, for example `~/.ssh`. `ssh` and the like are refused in favour of the
+  [servers](../servers/) tools, but only a user of its own keeps your keys out of reach.
 
 Not everything runs confined on Windows: Git Bash and other MSYS2 programs do
 not start, and programs that insist on writing the registry fail.

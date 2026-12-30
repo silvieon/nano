@@ -231,3 +231,12 @@ def test_powershell_runs_without_an_interactive_desktop(tmp_path):
     done = subprocess.run([sys.executable, str(script), str(tmp_path)], capture_output=True, text=True, env=env,
                           timeout=120)
     assert done.stdout.strip() == "0x0 42", done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(("command", "remote"), [
+    ("ssh me@web1 reboot", True), ("cd x; ssh.exe web1", True), ("& 'C:/x/ssh' web1", False), ("scp a b:c", True),
+    ("Invoke-Command -ComputerName x {ls}", True), ("git clone ssh://h/r", False), ("cat .ssh/config", False)])
+def test_other_machines_are_not_for_the_shell(command, remote):
+    from nano_shell.daemon import _REMOTE_RE
+
+    assert bool(_REMOTE_RE.search(command)) is remote

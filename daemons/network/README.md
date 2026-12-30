@@ -4,8 +4,11 @@ Finds out what is on the network, so Nano can use devices it has never been
 told about.
 
 - `interfaces` lists this host's addresses and the networks it may scan.
-- `discover(targets?, ports?, ssdp?)` finds live hosts with TCP connect probes
-  on common device ports, plus UPnP/SSDP. It needs no root privileges.
+- `discover(targets?, ports?, ssdp?)` scans the network: live hosts with host name,
+  hardware address (MAC) and open ports. It uses TCP connect probes on common device
+  ports, the system's neighbour table (finds hosts whose ports are all closed) and
+  UPnP/SSDP, and needs no root privileges. Names come from DNS, mDNS and NetBIOS; a
+  host that answers none of them has no name, and `names` lists them if they disagree.
 - `identify(hosts | addresses)` works out what each host is by talking to it,
   and returns entries ready for `memory.remember_many(category="devices")`:
 
@@ -34,6 +37,6 @@ refused unless listed explicitly. Probes are read-only and rate-limited
 | `NANO_NET_IPP_PORTS` | 631 |
 | `NANO_NET_RAW_PRINT_PORTS` | 9100-9102 |
 
-In containers, TCP probes reach the LAN through NAT, but SSDP multicast needs
+In containers, TCP probes reach the LAN through NAT, but SSDP, mDNS and hardware addresses need
 host networking (`hostNetwork: true` on Kubernetes, `network_mode: host` with
 Docker on Linux).

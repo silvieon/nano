@@ -57,6 +57,8 @@ data:
 
     [services.schedule]
     statefulset = { name = "nano-schedule", service = "nano-schedule", namespace = "nano", replicas = 1, port = 50071 }
+    [services.servers]
+    statefulset = { name = "nano-servers", service = "nano-servers", namespace = "nano", replicas = 1, port = 50072 }
 
     [services.pronsole]
     statefulset = { name = "nano-pronsole", service = "nano-pronsole", namespace = "nano", replicas = 1, port = 50070 }

@@ -39,6 +39,7 @@ PYTHONPATH = os.pathsep.join(
         "daemons/shell/src",
         "daemons/agents/src",
         "daemons/schedule/src",
+        "daemons/servers/src",
         "orchestrator/src",
         "tests/distributed",
     )

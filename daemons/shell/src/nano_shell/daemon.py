@@ -164,6 +164,8 @@ def and_then(command: str) -> str:
 
 # They need admin rights, or (conda) belong to somebody else's installation that happens to be on PATH.
 _MANAGER_RE = re.compile(r"\s*(?:&\s*)?(sudo|apt|apt-get|dnf|yum|pacman|brew|choco|winget|scoop|conda|mamba)(?:\.exe)?\s", re.I)
+# They would act on another machine without the user seeing the command (servers.run shows it).
+_REMOTE_RE = re.compile(r"(?:^|[\s;&|('\"/\\])(ssh|scp|sftp|plink|pscp|mosh|Enter-PSSession|Invoke-Command|New-PSSession)(?:\.exe)?(?=\s|$)", re.I)
 _NOT_FOUND_RE = re.compile(r"is not recognized|command not found|: not found|No such file or directory: '[^/']+'")
 
 
@@ -240,6 +242,9 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
         if manager := _MANAGER_RE.match(command):
             raise InvalidInput(f"{manager[1]} does not work here (no admin rights). Use shell.install instead, with "
                                'the names of the programs, e.g. packages=["pandoc"].', code="USE_INSTALL")
+        if remote := _REMOTE_RE.search(command):
+            raise InvalidInput(f"{remote[1]} is not for shell.run. Use servers.status, servers.look, servers.logs or "
+                               "servers.run for the user's servers.", code="USE_SERVERS")
         await ready()
         cwd = resolve_cwd(args.get("cwd"))
         shell = args.get("shell") or SHELLS[0]

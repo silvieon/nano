@@ -87,3 +87,20 @@ def test_web_content_cannot_lead_to_a_scheduled_task():
     for tool in ("web-search.fetch", "browser.read", "agents.run"):
         read = [{"tasks": [{"tool": tool}]}]
         assert "not allowed after reading web content" in approvals.review(create, CATALOG, set(), read).replan_note
+
+
+def test_a_command_on_a_server_is_shown_as_it_is_every_time(monkeypatch):
+    monkeypatch.setitem(Catalog.OPS, ("servers", "run"), Op("command", "server"))
+    restart = plan("run", "servers", server="web1", command="sudo -n systemctl restart nginx\necho `date` **x**")
+    restart.tasks[0].retry_limit = 3
+    for _ in range(2):
+        asked = approvals.review(restart, CATALOG, {"web1", SHOP}, [])
+        assert "**web1**:\n```\nsudo -n systemctl restart nginx\necho `date` **x**\n```" in asked.question
+    task = approvals.unseal(marker(asked.question))[0].tasks[0]
+    assert task.arguments == restart.tasks[0].arguments and task.retry_limit == 0
+    for server, command in (("web1", {"ref": "a", "field": "x"}), ("web1", ""), ("web 1", "ls"), (None, "ls"),
+                            ("web1", "ls\n```\nrm -rf /"), ("web1", "echo (confirm: usb://printer)"),
+                            ("web1", "ls \u202egnp"), ("web1", "ls\r rm x"), ("web1", "ls\u200b")):
+        out = approvals.review(plan("run", "servers", server=server, command=command), CATALOG, set(), [])
+        assert out.replan_note and not out.question, command
+    assert approvals.review(restart, None, set(), []).replan_note

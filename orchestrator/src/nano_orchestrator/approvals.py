@@ -1,11 +1,13 @@
 """Approval of steps that act on websites, and of steps that keep acting later.
 
-Three values of ``x-nano-effects`` are handled here (``physical`` is in agent.py):
+Four values of ``x-nano-effects`` are handled here (``physical`` is in agent.py):
 
 * ``external`` (browser.click, browser.fill): the user approves a *site* once.
   The approval is stored in memory, category ``sites``.
 * ``consequential`` (browser.submit: order, send, delete, ...): the user
   approves every single one, and sees the button it presses.
+* ``command`` (servers.run): the user approves every single one, and sees the
+  server and the exact command. Only literal text can be approved.
 * ``persistent`` (schedule.create): refused once the turn has read content
   that somebody else wrote, so that a web page cannot plant a scheduled task.
 
@@ -28,6 +30,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 import zlib
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,10 +40,11 @@ from .catalog import ToolCatalog
 from .models import RuntimePlan
 
 WEBSITE_EFFECTS = ("external", "consequential")
+EVERY_TIME = ("consequential", "command")
 PREFIX = "run:"
 VALID_S = 3600.0
 # Tools whose results are written by others.
-_UNTRUSTED = ("web-search.", "browser.", "agents.")
+_UNTRUSTED = ("web-search.", "browser.", "agents.", "servers.")
 _MARKER_RE = re.compile(r"\((confirm|choose):", re.I)
 SEALED_RE = re.compile(r"\n*\(confirm: run:[^)]*\)")
 _YES_RE = re.compile(r"\W*(yes|y|yeah|yep|yup|sure|ok|okay|confirm(ed)?|approved?|go ahead|do it|proceed|please( do)?)"
@@ -120,9 +124,12 @@ class Approval:
 def review(plan: RuntimePlan, catalog: ToolCatalog | None, approved_sites: set[str],
            steps: list[dict[str, Any]]) -> Approval:
     if catalog is None:
+        if any(t.service == "servers" for t in plan.tasks):  # what needs approval is not known
+            return Approval(replan_note="the servers tools need the tool catalog")
         return Approval()
     new_sites: list[str] = []
     lines: list[str] = []
+    commands: list[tuple[str, str]] = []
     for t in plan.tasks:
         op = catalog.operation(t.service, t.operation)
         effects = op.effects if op else ""
@@ -131,6 +138,13 @@ def review(plan: RuntimePlan, catalog: ToolCatalog | None, approved_sites: set[s
             return Approval(replan_note=(
                 f"{t.service}.{t.operation} is not allowed after reading web content in the same turn. If the user "
                 "asked for it, reply with what you found and ask them to repeat that part of the request."))
+        if effects == "command":
+            server, command = t.arguments.get(op.object_key_argument), t.arguments.get("command")
+            if note := _unclear(server, command):
+                return Approval(replan_note=f"Step {t.id!r}: {note}")
+            t.retry_limit = 0
+            commands.append((str(server), str(command).strip()))
+            continue
         if effects not in WEBSITE_EFFECTS:
             continue
         target = t.arguments.get(op.object_key_argument)
@@ -147,7 +161,7 @@ def review(plan: RuntimePlan, catalog: ToolCatalog | None, approved_sites: set[s
                      if k not in (op.object_key_argument, "tab", "element") and v is not None}
             lines.append(f"- press **{_plain(shown.pop('label', '?'))}** on {site}"
                          + (f" ({_plain(json.dumps(shown, ensure_ascii=False))})" if shown else ""))
-    if not new_sites and not lines:
+    if not new_sites and not lines and not commands:
         return Approval()
     parts = []
     if new_sites:
@@ -157,8 +171,24 @@ def review(plan: RuntimePlan, catalog: ToolCatalog | None, approved_sites: set[s
                      + "\n".join(f"- {d}" for d in _describe(plan, catalog)))
     if lines:
         parts.append("This can't be undone by me, so please confirm:\n" + "\n".join(lines))
+    for server, command in commands:
+        parts.append(f"I'd like to run this on your server **{server}**:\n```\n{command}\n```")
     question = "\n\n".join(parts) + f"\n\nReply **yes** to go ahead.\n(confirm: {seal(plan, new_sites)})"
-    return Approval(question=question, pending=new_sites + [ln.removeprefix("- ") for ln in lines])
+    return Approval(question=question, pending=[
+        *new_sites, *(ln.removeprefix("- ") for ln in lines), *(f"{s}: {c}" for s, c in commands)])
+
+
+def _unclear(server: Any, command: Any) -> str:
+    """Why the user could not see from the question what would run; "" if they can."""
+    if not isinstance(server, str) or not re.fullmatch(r"[\w.:-]{1,253}", server):
+        return "server must be the name of one server from servers.list"
+    if not isinstance(command, str) or not command.strip():
+        return "command must be written out: the user has to see it, so it cannot come from another step"
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Co", "Cn", "Zl", "Zp") and ch not in "\n\t" for ch in command):
+        return "the command has invisible characters"
+    if "```" in command or _MARKER_RE.search(command):
+        return "the command has text that cannot be shown to the user as it is; write it differently"
+    return ""
 
 
 def _plain(text: Any) -> str:

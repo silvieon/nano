@@ -45,7 +45,7 @@ class OperationSpec:
         """Declared via ``x-nano-effects``; sub-agents get no operation that has any.
 
         ``physical``: acts on a device. ``external``: acts on a website. Both need the user's yes
-        once per target. ``consequential``: needs it every time. ``persistent``: keeps acting later,
+        once per target. ``consequential`` and ``command``: need it every time. ``persistent``: keeps acting later,
         so it must not follow from content Nano read. ``destructive``: deletes something.
         """
         return str(self.input_schema.get("x-nano-effects", ""))

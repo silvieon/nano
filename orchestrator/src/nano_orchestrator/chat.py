@@ -716,7 +716,7 @@ async def _run_turn(
         with contextlib.suppress(contracts.HandoffError):  # then every tool stays on offer
             kinds = list((await asyncio.to_thread(layers.route, llm, history_text, current)).kinds)
             kinds += ["device"] if intents and "device" not in kinds else []
-            if asks and "web" in kinds and not _OWN_RE.search(current):
+            if asks and "web" in kinds and set(kinds) <= {"web", "machine"} and not _OWN_RE.search(current):
                 kinds = ["web"]  # about the world: the small model likes to add "machine"
     if kinds == ["web"] and not intents and cat.operation("web-search", "search") and cat.operation("web-search", "fetch"):
         # A question about the world is answered from sources, or not at all.
@@ -824,7 +824,7 @@ async def _run_turn(
             yield done("confirm", pending_confirmation=gate.pending)
             return
         repeat = next((t for t in plan.tasks if cat is not None and (op := cat.operation(t.service, t.operation))
-                       and op.effects == "consequential" and agent.physical_signature(t) in physical_done), None)
+                       and op.effects in approvals.EVERY_TIME and agent.physical_signature(t) in physical_done), None)
         approval = approvals.Approval(replan_note=f"Step {repeat.id!r} was already done in this turn; do not repeat it."
                                       ) if repeat else approvals.review(plan, cat, sites, steps)
         if approval.replan_note:

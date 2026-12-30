@@ -179,6 +179,16 @@ services:
       TZ: ${TZ:-UTC}   # scheduled times are in this time zone
     volumes: [schedule-state:/var/lib/nano]
 
+  # `nanoctl ssh add` on the host writes the list of servers and the key.
+  servers:
+    <<: *daemon
+    command: ["-m", "nano_servers"]
+    environment:
+      NANO_INTERNAL_TOKEN: *internal-token
+      NANO_DAEMON_ADDR: 0.0.0.0:50072
+      NANO_SERVERS_DIR: /etc/nano/ssh
+    volumes: [servers-state:/var/lib/nano, "${NANO_SERVERS_DIR:-../../.nano-state/ssh}:/etc/nano/ssh:ro"]
+
   pronsole:
     <<: *daemon
     command: ["-m", "nano_pronsole"]
@@ -209,3 +219,4 @@ volumes:
   space: {}
   agents-state: {}
   schedule-state: {}
+  servers-state: {}

@@ -549,6 +549,22 @@ plans carry the state and results of their tasks. The same is at `GET /v1/activi
 - `POST /v1/requests` and `POST /v1/plans` do not go through the layers and are only
   listed under Tools, except for sub-agents started that way.
 
+## Part 11: Servers and network names
+
+- **`servers` daemon**: status, details and logs of Linux and Windows servers over SSH without asking;
+  any other command only after a yes to the exact text, every time. Servers are added with
+  `nanoctl ssh add`. See [daemons/servers/README.md](daemons/servers/README.md).
+- **`network.discover`** also returns host names (DNS, mDNS, NetBIOS) and hardware addresses, and finds
+  hosts whose ports are all closed.
+- **Tested:** the real `ssh` client against an SSH server on loopback (Windows commands run for real; the
+  Linux scripts were run in Git's `sh`, which lacks `systemctl`, `journalctl` and the like), every
+  way to `servers.run`, and a scan of a real home network.
+- **Checked live on Linux** (Ubuntu 24.04 under WSL): Nano installed as its own user, a server added with
+  `nanoctl ssh add`, every reading operation and `servers.run` against OpenSSH with systemd on the same
+  machine, and the scan with hardware addresses against a second network namespace.
+- **Not tested:** a separate Linux server, a real Windows server (its commands ran without `sshd`), the
+  installed service on Windows, Docker and Kubernetes, and whether a small model picks these tools well.
+
 ## Repo cleanup
 
 - One Cargo workspace (per-crate `Cargo.lock`s removed; shared `target/`).

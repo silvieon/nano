@@ -52,7 +52,7 @@ The stack has two halves that can run together or separately:
 | Group | What runs | Start it alone |
 |---|---|---|
 | `model` | the harnessed model: **nano-runtime** (scheduler, routing, event store) and **nano-api** (LLM planner, chat, HTTP/SSE API) | `./nanoctl up model -d` |
-| `tools` | the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser, shell, agents, schedule (pronsole with `--with-pronsole`) | `./nanoctl up tools -d` |
+| `tools` | the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser, shell, agents, schedule, servers (pronsole with `--with-pronsole`) | `./nanoctl up tools -d` |
 
 Every command takes `--target local|docker|k8s`; the default is `local`
 (supervised child processes on this machine). For example,
@@ -108,7 +108,7 @@ nano-runtime  SubmitPlan returns immediately ("set and forget")
    ├─ call plane: service registry, durable-object routing, re-attach
    └─ event store: append-only log + plan/task snapshots (crash recovery)
         ↓ gRPC ToolService
-tool daemons (durable objects): filesystem · web-search · document · codegen · memory · network · printing · browser · shell · agents · schedule · pronsole
+tool daemons (durable objects): filesystem · web-search · document · codegen · memory · network · printing · browser · shell · agents · schedule · servers · pronsole
 ```
 
 What works today:
@@ -132,7 +132,7 @@ What works today:
   - code generation: generate and check; execution is opt-in.
   - memory: categorized long-term memory (devices, people, preferences,
     places, procedures, facts) with search.
-  - network: discovery and identification of devices on allowed networks
+  - network: scans allowed networks (host names, addresses, ports) and identifies devices
     (IPP, PJL, HTTP, Moonraker, OctoPrint, SSH, UPnP) and read-only queries.
   - printing: IPP and raw/JetDirect.
   - browser: headless Chromium (Playwright) with a persistent profile: renders JavaScript pages,
@@ -143,6 +143,7 @@ What works today:
   - agents: sub-agents that look up how to do something, install what is
     missing, do it, verify it and remember how.
   - schedule: jobs that run later or regularly, each done by a sub-agent.
+  - servers: status and logs of your servers over SSH, and commands after your yes.
   - PronsoleD printer adapter.
 - **Chat that gets things done.** `POST /v1/chat` (and an OpenAI-compatible
   `/v1/chat/completions`) runs multi-step turns: memory first, then plan,
@@ -182,7 +183,7 @@ python -m venv .venv
 .venv/bin/python -m pip install -e proto/python -e daemons/sdk -e "orchestrator[api]" \
     -e "daemons/filesystem[sftp]" -e daemons/web-search -e daemons/document -e daemons/codegen \
     -e daemons/pronsole -e daemons/memory -e daemons/network -e daemons/printing -e daemons/browser \
-    -e daemons/shell -e daemons/agents -e daemons/schedule
+    -e daemons/shell -e daemons/agents -e daemons/schedule -e daemons/servers
 cargo build --release -p nano-runtime
 ```
 

@@ -569,6 +569,11 @@ def create_app(
         finally:
             if rows := meter.rows():
                 await record_usage(state.stub, usage_plan(rows, "api"))
+        rules = None if body.dry_run else catalog or await state.catalog()
+        asks = [f"{t.service}.{t.operation}" for t in result.plan.tasks
+                if rules and (op := rules.operation(t.service, t.operation)) and op.effects == "command"]
+        if asks:  # nobody has seen what the model wants to run
+            raise HTTPException(409, f"{', '.join(asks)} needs the user's approval: ask through /v1/chat")
         out: dict[str, Any] = {
             "plan_id": None,
             "attempts": result.context.attempts,

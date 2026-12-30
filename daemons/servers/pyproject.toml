@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nano-servers-daemon"
+version = "0.1.0"
+description = "Nano servers daemon: look at and act on the user's servers over SSH"
+requires-python = ">=3.12"
+dependencies = ["nano-daemon-sdk"]
+
+[project.scripts]
+nano-servers-daemon = "nano_servers.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

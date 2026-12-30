@@ -44,3 +44,6 @@ max_concurrency = 4
 
 [services.schedule]
 endpoints = ["http://127.0.0.1:50071"]
+
+[services.servers]
+endpoints = ["http://127.0.0.1:50072"]

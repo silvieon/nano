@@ -36,6 +36,7 @@ resources:
   - shell.yaml
   - agents.yaml
   - schedule.yaml
+  - servers.yaml
   - workspace.yaml
   - pronsole.yaml
   - network-policy.yaml

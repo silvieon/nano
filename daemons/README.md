@@ -17,6 +17,7 @@ is deliberately not fixed; the Python daemons are built on the durable SDK.
 | [`agents/`](agents/) | `nano_agents` | 50069 | run, status (sub-agents that research, install and do a whole job) |
 | [`pronsole/`](pronsole/) | `nano_pronsole` | 50070 | printers, status, temperature, position, send, print, pause, resume, abort |
 | [`schedule/`](schedule/) | `nano_schedule` | 50071 | create, list, pause, resume, run, delete (jobs that run later or regularly) |
+| [`servers/`](servers/) | `nano_servers` | 50072 | list, status, look, logs, **run** (your servers over SSH) |
 | [`../tools/echo-daemon`](../tools/echo-daemon) | Rust | 50051 | echo (reference implementation) |
 
 Every daemon runs locally (`python -m <module>`), in a container
@@ -45,7 +46,8 @@ input_schema={"type": "object", "x-nano-effects": "physical", ...}, object_key_a
 Chat then only runs it against a device the user has confirmed, identified by
 the value of the operation's `object_key_argument`. The user is asked once per
 device, and the confirmation is remembered in memory (`devices`,
-`confirmed: true`). `x-nano-effects: destructive` marks irreversible
+`confirmed: true`). With `x-nano-effects: command` the user sees the exact
+`command` argument and is asked every time. `x-nano-effects: destructive` marks irreversible
 operations (for example `memory.forget`) for the planner's policy.
 
 ## Writing a new daemon

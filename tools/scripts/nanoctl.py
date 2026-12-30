@@ -9,6 +9,8 @@
     nanoctl check                         validate configuration
     nanoctl browser login [url]           open the agent's browser profile in a window to sign in to sites
     nanoctl space path|size|reset         where Nano installs software for itself; reset deletes all of it
+    nanoctl ssh add|list|check|trust|remove
+                                          the servers Nano may look at and, after your yes, run commands on
     nanoctl server setup|info             dedicated server: listen on the LAN with a token
     nanoctl server install|uninstall      copy Nano to an admin-owned directory and start it at boot from there,
                                           as a user of its own (systemd / Windows Task Scheduler)
@@ -19,7 +21,7 @@ Component groups:
     model   the harnessed model: nano-runtime (scheduler, routing, event store)
             + nano-api (LLM planner, chat, HTTP/SSE API)
     tools   the tool daemons: filesystem, web-search, document, codegen, memory, network, printing, browser,
-            shell, agents, schedule (+ pronsole with --with-pronsole)
+            shell, agents, schedule, servers (+ pronsole with --with-pronsole)
     all     both (default)
 
 Targets (``--target``, default ``local``):
@@ -71,6 +73,7 @@ def _install_info() -> dict:
 INSTALLED = _install_info()
 DATA = Path(INSTALLED["data"]) if INSTALLED else ROOT  # what must stay writable
 STATE = DATA / ".nano-state"
+SERVERS = STATE / "ssh"   # which servers, their host keys, Nano's key; commands cannot reach it
 SPACE = DATA / ".nano-space"
 WORKSPACE = DATA / "workspace"
 RUN = STATE / "run"
@@ -96,6 +99,7 @@ PYTHONPATH = [
     "daemons/shell/src",
     "daemons/agents/src",
     "daemons/schedule/src",
+    "daemons/servers/src",
     "daemons/pronsole/src",
 ]
 
@@ -115,6 +119,7 @@ EDITABLE_PACKAGES = [
     "daemons/shell",
     "daemons/agents",
     "daemons/schedule",
+    "daemons/servers",
 ]
 
 # name, module, port. Ports match config/runtime.local.toml and compose.
@@ -130,6 +135,7 @@ TOOLS = [
     ("shell", "nano_shell", 50068),
     ("agents", "nano_agents", 50069),
     ("schedule", "nano_schedule", 50071),
+    ("servers", "nano_servers", 50072),
 ]
 PRONSOLE = ("pronsole", "nano_pronsole", 50070)
 RUNTIME_PORT = 50050
@@ -591,6 +597,8 @@ def build_children(group: str, args: argparse.Namespace) -> list[Child]:
                 e = shell_env(e)
             elif name == "agents":
                 e.setdefault("NANO_AGENTS_RUNTIME_ADDR", args.register or f"127.0.0.1:{RUNTIME_PORT}")
+            elif name == "servers":
+                e.setdefault("NANO_SERVERS_DIR", str(SERVERS))
             elif name == "schedule":
                 e.setdefault("NANO_SCHEDULE_RUNTIME_ADDR", args.register or f"127.0.0.1:{RUNTIME_PORT}")
             children.append(Child(name, [*python, "-m", module], e, port))
@@ -1820,6 +1828,144 @@ def cmd_space(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- servers reached over SSH -----------------------------------------------------
+
+
+def _registry():
+    if not INSTALLED:
+        sys.path.insert(0, str(ROOT / "daemons" / "servers" / "src"))
+    from nano_servers import registry
+
+    return registry
+
+
+def _resolve_ssh(target: str, port: int | None) -> tuple[str, str, int]:
+    """(user, host, port) of ``user@host`` or of an alias in the user's own SSH configuration."""
+    reg = _registry()
+    ssh = reg.program("ssh") or die("OpenSSH is not installed (ssh was not found)")
+    if target.startswith("-"):
+        die(f"{target!r} is not a server")
+    done = subprocess.run([ssh, "-G", *(["-p", str(port)] if port else []), "--", target], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+    if done.returncode:
+        die(f"{target}: {done.stderr.strip()}")
+    found = dict(ln.split(" ", 1) for ln in done.stdout.splitlines() if " " in ln)
+    if any(found.get(k, "none") != "none" for k in ("proxyjump", "proxycommand")):
+        die(f"{target} is reached through another machine (ProxyJump or ProxyCommand), which Nano does not support")
+    return found["user"], found["hostname"], int(found["port"])
+
+
+def _host_keys(server) -> tuple[list[str], str, list[str]]:
+    """(known_hosts lines, SSH version, fingerprints) as the server presents them now."""
+    reg = _registry()
+    done = subprocess.run([reg.program("ssh-keyscan") or "ssh-keyscan", "-T", "10", "-p", str(server.port), server.host],
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip() and not ln.startswith("#")]
+    banner = re.search(r"SSH-[\d.]+-(\S+)", done.stdout + done.stderr)
+    if not lines:
+        die(f"no SSH server answers at {server.host} port {server.port}. {done.stderr.strip()[-300:]}")
+    shown = subprocess.run([reg.program("ssh-keygen") or "ssh-keygen", "-lf", "-"], input="\n".join(lines) + "\n",
+                           capture_output=True, text=True).stdout.splitlines()
+    return lines, banner[1] if banner else "", [f"{p[1]} {p[-1]}" for ln in shown if len(p := ln.split()) >= 4]
+
+
+def _confirm_host(server, prints: list[str], given: str | None) -> None:
+    if given:
+        if not any(given in p.split() for p in prints):
+            die(f"{server.host} has other keys than {given}: {', '.join(prints)}")
+        return
+    say(f"{server.host} identifies itself with:")
+    for p in prints:
+        say(f"  {p}")
+    say("Compare one of them with what `ssh-keygen -lf` says about /etc/ssh/ssh_host_*_key.pub (Linux) or\n"
+        "C:\\ProgramData\\ssh\\ssh_host_*_key.pub (Windows) on the server itself.")
+    try:
+        answer = input("Is it the right server? [yes/no] ")
+    except (EOFError, RuntimeError):  # RuntimeError: no stdin at all
+        die("confirm it with --fingerprint SHA256:... when there is no terminal to ask in")
+    if answer.strip().lower() != "yes":
+        die("nothing was changed")
+
+
+def _login(registry, server) -> str:
+    """"" if Nano can log in, else what to do."""
+    from nano_servers.registry import Registry
+
+    done = subprocess.run([*Registry.ssh(registry, server), "exit 0"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if done.returncode == 0:
+        return ""
+    error = done.stderr.strip()[-400:]
+    if "Permission denied" not in error or "Load key" in error or server.key:
+        return error or f"ssh ended with code {done.returncode}"
+    line = registry.make_key()
+    if server.system == "windows":
+        where = ("  %USERPROFILE%\\.ssh\\authorized_keys, or if the user is an administrator to\n"
+                 "  C:\\ProgramData\\ssh\\administrators_authorized_keys")
+    else:
+        where = "  ~/.ssh/authorized_keys"
+    return (f"it does not accept Nano's key yet. Add this line on {server.name}, as {server.user}, to\n{where}\n\n{line}\n\n"
+            f"then run: nanoctl ssh check {server.name}")
+
+
+def cmd_ssh(args: argparse.Namespace) -> int:
+    reg, do = _registry(), args.ssh_cmd
+    if do == "add":  # an alias means something only in this user's SSH configuration
+        args.user, args.host, args.port = _resolve_ssh(args.target, args.port)
+        if args.key:
+            args.key = str(Path(args.key).expanduser().absolute())
+    if info := own_user():
+        if do == "add":
+            if args.key:
+                die("the installed Nano has a user of its own, which cannot read your keys; leave out --key to use Nano's own")
+            extra = [f"--{k}={v}" for k in ("system", "note", "fingerprint") if (v := getattr(args, k))]
+            return as_installed(info, "ssh", "add", args.name, f"{args.user}@{args.host}", f"--port={args.port}", *extra)
+        extra = [f"--fingerprint={args.fingerprint}"] if getattr(args, "fingerprint", None) else []
+        return as_installed(info, "ssh", do, *([args.name] if getattr(args, "name", None) else []), *extra)
+    registry = reg.Registry(Path(base_env().get("NANO_SERVERS_DIR") or SERVERS))
+    try:
+        servers = registry.servers()
+    except ValueError as e:
+        die(str(e))
+    if do == "list":
+        for s in servers.values():
+            say(f"{s.name:<16} {s.user}@{s.host}:{s.port}  {s.system}" + (f"  {s.note}" if s.note else ""))
+        if not servers:
+            say("none yet: nanoctl ssh add NAME USER@HOST")
+        return 0
+    if do == "add":
+        if args.key and not Path(args.key).is_file():
+            die(f"there is no key {args.key}")
+        try:
+            server = reg.Server(name=args.name, host=args.host, user=args.user, port=args.port, key=args.key or "",
+                                system=args.system or "linux", note=args.note or "")
+        except ValueError as e:
+            die(str(e))
+        lines, version, prints = _host_keys(server)
+        if not args.system and "windows" in version.lower():
+            server = reg.Server(**{**server.__dict__, "system": "windows"})
+        _confirm_host(server, prints, args.fingerprint)
+        registry.trust(server, lines)
+        if not server.key:
+            registry.make_key(_account().qualified(INSTALLED["account"]) if IS_WIN and INSTALLED.get("account") else "")
+        registry.save({**servers, server.name: server})
+        say(f"added {server.name} ({server.system})")
+    elif args.name not in servers:
+        die(f"there is no server {args.name!r}; see `nanoctl ssh list`")
+    else:
+        server = servers[args.name]
+        if do == "remove":
+            registry.save({k: v for k, v in servers.items() if k != args.name})
+            say(f"removed {args.name}. Its authorized_keys still has the key; delete that line there too.")
+            return 0
+        if do == "trust":
+            lines, _, prints = _host_keys(server)
+            _confirm_host(server, prints, args.fingerprint)
+            registry.trust(server, lines)
+    problem = _login(registry, server)
+    say(f"{server.name}: " + (problem or "Nano can log in"))
+    return 1 if problem else 0
+
+
 def browser_profile() -> Path:
     env = base_env()
     return Path(env.get("NANO_BROWSER_PROFILE") or STATE / "daemons" / "browser" / "profile")
@@ -1961,6 +2107,25 @@ def main(argv: list[str] | None = None) -> int:
     for name, text in (("path", "print its path"), ("size", "what is installed and how big it is"),
                        ("reset", "delete everything Nano installed")):
         ps.add_parser(name, help=text).set_defaults(func=cmd_space)
+
+    p = sub.add_parser("ssh", help="the servers Nano may look at and act on")
+    rs = p.add_subparsers(dest="ssh_cmd", required=True)
+    q = rs.add_parser("add", help="add a server, or change it")
+    q.add_argument("name", help="what you call it")
+    q.add_argument("target", metavar="USER@HOST", help="or an alias from your own SSH configuration")
+    q.add_argument("--port", type=int, default=None)
+    q.add_argument("--system", choices=("linux", "windows"), help="default: what its SSH server says")
+    q.add_argument("--key", help="a private key file without a passphrase; default: a key of Nano's own")
+    q.add_argument("--note", help="what it is for; Nano reads this")
+    q.add_argument("--fingerprint", help="the server's key fingerprint, instead of being asked")
+    rs.add_parser("list", help="the servers Nano knows")
+    for name, text in (("check", "can Nano log in? If not, what to do"), ("trust", "confirm a new host key"),
+                       ("remove", "forget a server")):
+        q = rs.add_parser(name, help=text)
+        q.add_argument("name")
+        if name == "trust":
+            q.add_argument("--fingerprint", help="the server's key fingerprint, instead of being asked")
+    p.set_defaults(func=cmd_ssh)
 
     p = sub.add_parser("server", help="run Nano as a dedicated server (LAN access, start at boot)",
                        description="Run Nano as the dedicated server of an agent PC.")

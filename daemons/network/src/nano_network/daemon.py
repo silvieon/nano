@@ -2,7 +2,9 @@
 
 Operations
     interfaces   this host's addresses and the networks Nano may scan
-    discover     find live hosts: TCP connect probes on device ports, plus SSDP
+    discover     scan: live hosts with their names, hardware addresses and open
+                 ports (TCP connect probes, the neighbour table, DNS, mDNS,
+                 NetBIOS, SSDP)
     identify     work out what each host is (printer, 3D printer, camera, NAS,
                  router, computer) by talking to it: IPP, PJL, HTTP, Moonraker,
                  OctoPrint, SSH banners, UPnP descriptions. Output entries are
@@ -46,6 +48,8 @@ from xml.etree import ElementTree
 
 from nano_daemon import InvalidInput, PermissionDenied, TaskContext, ToolDaemon
 from nano_daemon.protocols import ipp, pjl
+
+from . import names
 
 S = "string"
 DEFAULT_PORTS = [22, 80, 443, 445, 515, 554, 631, 1883, 5000, 7125, 8080, 8443, 9100]
@@ -115,6 +119,8 @@ class Settings:
     timeout: float = 0.5
     concurrency: int = 256
     max_hosts: int = 1024
+    netbios_port: int = names.NETBIOS_PORT
+    mdns_port: int = names.MDNS_PORT
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -426,7 +432,7 @@ async def probe_http(host: str, port: int, timeout: float) -> Finding | None:
 
 
 async def identify_host(settings: Settings, host: str, open_ports: list[int] | None,
-                        ssdp: list[dict[str, str]] | None = None) -> dict[str, Any]:
+                        ssdp: list[dict[str, str]] | None = None, hostname: str = "") -> dict[str, Any]:
     t = settings.timeout
     ports = open_ports
     if ports is None:
@@ -484,14 +490,16 @@ async def identify_host(settings: Settings, host: str, open_ports: list[int] | N
                                 manufacturer=desc.get("manufacturer", ""), model=desc.get("modelName", ""),
                                 protocols=[{"protocol": "upnp", "uri": loc}] if loc else [],
                                 evidence=[f"SSDP {resp.get('st', '')} {resp.get('server', '')}".strip()]))
-    return merge_findings(host, ports, findings)
+    return merge_findings(host, ports, findings, hostname)
 
 
-def merge_findings(host: str, ports: list[int], findings: list[Finding]) -> dict[str, Any]:
+def merge_findings(host: str, ports: list[int], findings: list[Finding], hostname: str = "") -> dict[str, Any]:
     known = [f for f in findings if f.kind]
     known.sort(key=lambda f: (KIND_PRIORITY.index(f.kind) if f.kind in KIND_PRIORITY else 99, -f.confidence))
     best = known[0] if known else Finding(kind="unknown", confidence=0.1)
     name = best.name or next((f.name for f in findings if f.name), "") or f"device {host}"
+    if hostname and name.endswith(host):  # "SSH host 10.0.0.4" says less
+        name = hostname
     protocols, seen = [], set()
     for f in sorted(findings, key=lambda f: f is not best):
         for p in f.protocols:
@@ -515,6 +523,7 @@ def merge_findings(host: str, ports: list[int], findings: list[Finding]) -> dict
         "manufacturer": best.manufacturer or next((f.manufacturer for f in findings if f.manufacturer), ""),
         "model": best.model or next((f.model for f in findings if f.model), ""),
         "address": host,
+        **({"hostname": hostname} if hostname else {}),
         "open_ports": ports,
         "protocols": protocols,
         "capabilities": capabilities,
@@ -551,8 +560,8 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
 
     @d.operation(
         "discover",
-        description="Find live hosts on allowed networks with TCP connect probes on common device ports "
-                    "(and optionally SSDP). Read-only. Feed the result to identify.",
+        description="Scan the network: which hosts are there, with their host names, hardware addresses and open ports. "
+                    "Read-only. To find out what kind of device each one is, feed the result to identify.",
         input_schema={
             "type": "object",
             "properties": {
@@ -588,14 +597,24 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
         ssdp_hits = await ssdp_task if ssdp_task else []
         ssdp_by_addr = {r["address"]: r["responses"] for r in ssdp_hits}
         out = []
-        for h in sorted(set(found) | set(ssdp_by_addr), key=lambda a: tuple(int(x) for x in a.split("."))):
+        # Probing made the system look up every address, so hosts without an open port are known too.
+        macs = await asyncio.to_thread(names.neighbours)
+        live = set(found) | set(ssdp_by_addr) | (macs.keys() & set(hosts))
+        ctx.progress(1.0, f"asking {len(live)} hosts for their names")
+        named = await names.names(sorted(live), max(1.5, timeout * 2), cfg.netbios_port, cfg.mdns_port)
+        own = set(local_ipv4s())
+        for h in sorted(live, key=lambda a: tuple(int(x) for x in a.split("."))):
             entry: dict[str, Any] = {"address": h, "open_ports": sorted(found.get(h, []))}
             if h in ssdp_by_addr:
                 entry["ssdp"] = ssdp_by_addr[h]
-            try:
-                entry["hostname"] = (await asyncio.wait_for(asyncio.to_thread(socket.gethostbyaddr, h), 1.0))[0]
-            except Exception:  # noqa: BLE001
-                pass
+            if said := named.get(h, {}):
+                entry["hostname"] = said.get("dns") or said.get("mdns") or said["netbios"]
+                if len({n.partition(".")[0].lower() for n in said.values()}) > 1:
+                    entry["names"] = said  # they disagree
+            if h in own:
+                entry["this_machine"] = True
+            if h in macs:
+                entry["mac"] = macs[h]
             out.append(entry)
         return {"hosts": out, "scanned": len(hosts), "ports": ports, "count": len(out)}
 
@@ -614,19 +633,20 @@ def build_daemon(settings: Settings | None = None, **daemon_kwargs: Any) -> Tool
         long_running=True,
     )
     async def identify(ctx: TaskContext, args: dict) -> dict:
-        targets: list[tuple[str, list[int] | None, list | None]] = []
+        targets: list[tuple[str, list[int] | None, list | None, str]] = []
         for h in list(args.get("hosts") or []) + list(args.get("addresses") or []):
             if isinstance(h, str):
-                targets.append((h, None, None))
+                targets.append((h, None, None, ""))
             elif isinstance(h, dict) and h.get("address"):
-                targets.append((h["address"], [int(p) for p in h.get("open_ports", [])] or None, h.get("ssdp")))
+                targets.append((h["address"], [int(p) for p in h.get("open_ports", [])] or None, h.get("ssdp"),
+                                names.clean(str(h.get("hostname") or ""))))
         if not targets:
             return {"devices": [], "count": 0}
-        for addr, _, _ in targets:
+        for addr, *_ in targets:
             cfg.check(addr)
         devices = []
-        for i, (addr, ports, ssdp) in enumerate(targets):
-            devices.append(await identify_host(cfg, addr, ports, ssdp))
+        for i, (addr, ports, ssdp, hostname) in enumerate(targets):
+            devices.append(await identify_host(cfg, addr, ports, ssdp, hostname))
             ctx.progress((i + 1) / len(targets), f"identified {addr}")
         devices.sort(key=lambda dv: (KIND_PRIORITY.index(dv["kind"]) if dv["kind"] in KIND_PRIORITY else 99,
                                      dv["address"]))

@@ -109,7 +109,12 @@ Logs are in `.nano-state/logs/` in the data directory; `nanoctl logs` reads them
 (`NANO_LOG_MAX_MB` changes the size). Per-request access logs are off
 (`NANO_API_ACCESS_LOG=1` turns them on).
 
-### Things a dedicated box needs
+### Your other servers
+
+`nanoctl ssh add NAME USER@HOST` lets Nano look at a server, and run commands on it after you say yes:
+[daemons/servers/README.md](../daemons/servers/README.md).
+
+## Things a dedicated box needs
 
 - **Firewall.** On Windows, an elevated `server install` adds an inbound rule
   for the API port on private and domain networks only (skip it with

@@ -165,6 +165,8 @@ def test_the_route_decides_the_tools():
     assert names(["web"]) == {"web-search.search", "memory.remember", "greenhouse.water"}
     assert names(["web", "schedule"]) >= {"web-search.search", "schedule.create"}
     assert len(names(["other"])) == 5
+    cat = catalog("servers.run", "servers.status", "shell.run", "web-search.search")
+    assert names(["server"]) == {"servers.run", "servers.status"}
 
 
 def test_every_kind_has_tools():
