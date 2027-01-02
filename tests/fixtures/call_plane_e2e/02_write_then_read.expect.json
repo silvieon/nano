@@ -1,0 +1,16 @@
+{
+  "plan": "SUCCEEDED",
+  "tasks": {
+    "write-file": {
+      "state": "SUCCEEDED",
+      "attempts": 1
+    },
+    "read-file": {
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "output": {
+        "content": "hello from the integration corpus"
+      }
+    }
+  }
+}

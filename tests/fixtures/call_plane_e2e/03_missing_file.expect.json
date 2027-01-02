@@ -1,0 +1,11 @@
+{
+  "plan": "FAILED",
+  "tasks": {
+    "read-missing": {
+      "state": "FAILED",
+      "attempts": 1,
+      "error": "NOT_FOUND",
+      "retryable": false
+    }
+  }
+}

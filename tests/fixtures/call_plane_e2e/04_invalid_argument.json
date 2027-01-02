@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "bad-read",
+      "service": "filesystem",
+      "operation": "read",
+      "arguments": {"path": 123},
+      "depends_on": [],
+      "timeout_ms": 30000,
+      "retry_limit": 2
+    }
+  ]
+}

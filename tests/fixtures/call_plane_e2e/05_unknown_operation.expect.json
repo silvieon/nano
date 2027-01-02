@@ -1,0 +1,11 @@
+{
+  "plan": "FAILED",
+  "tasks": {
+    "explode": {
+      "state": "FAILED",
+      "attempts": 1,
+      "error": "UNKNOWN_OPERATION",
+      "retryable": false
+    }
+  }
+}

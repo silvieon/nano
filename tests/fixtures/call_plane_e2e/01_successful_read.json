@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "read-file",
+      "service": "filesystem",
+      "operation": "read",
+      "arguments": {"path": "inside.txt"},
+      "depends_on": [],
+      "timeout_ms": 30000,
+      "retry_limit": 0
+    }
+  ]
+}

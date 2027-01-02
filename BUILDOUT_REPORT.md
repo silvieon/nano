@@ -574,7 +574,7 @@ plans carry the state and results of their tasks. The same is at `GET /v1/activi
     folded into the canonical files, extended rather than changed. Originals
     are in the session scratchpad, not the repo.
 - `tests/README.md` no longer says "copy into the repo root"; the component
-  READMEs, `docs/architecture.md` and `docs/io-contracts.md` are updated;
+  READMEs, `docs/components.md` and `docs/io-contracts.md` are updated;
   `config/` has runnable examples.
 - `ruff.toml` added; lint clean. `cargo fmt` and clippy clean. I did **not**
   run `ruff format` over your existing files, to avoid style churn.

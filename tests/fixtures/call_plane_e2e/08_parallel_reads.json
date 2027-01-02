@@ -1,0 +1,1 @@
+{"version":1,"nodes":[{"id":"read-a","service":"filesystem","operation":"read","arguments":{"path":"a.txt"},"depends_on":[],"timeout_ms":30000,"retry_limit":0},{"id":"read-b","service":"filesystem","operation":"read","arguments":{"path":"b.txt"},"depends_on":[],"timeout_ms":30000,"retry_limit":0}]}

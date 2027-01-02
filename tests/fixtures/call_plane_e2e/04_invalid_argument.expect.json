@@ -1,0 +1,11 @@
+{
+  "plan": "FAILED",
+  "tasks": {
+    "bad-read": {
+      "state": "FAILED",
+      "attempts": 1,
+      "error": "INVALID_INPUT",
+      "retryable": false
+    }
+  }
+}

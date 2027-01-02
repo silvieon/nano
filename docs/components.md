@@ -1,4 +1,6 @@
-# Architecture
+# Components
+
+What is built, part by part. [ARCHITECTURE.md](ARCHITECTURE.md) has the ideas behind it.
 
 ## 1. Orchestrator — Python
 

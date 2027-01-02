@@ -1,34 +1,112 @@
 # Nano
 
-Nano is a distributed, agentic execution runtime designed to turn human-readable requests into executable, observable work.
+Nano is a distributed, agentic execution runtime designed to turn human-readable requests into **executable, observable, and recoverable work**.
 
-The core architecture separates **semantic reasoning** from **deterministic execution**:
+The central design principle is a strict separation between **semantic reasoning** and **deterministic execution**. An LLM decides what work should be done; structured intermediary representations translate that intent into an execution plan; a deterministic runtime schedules the work; and concrete tools execute behind a typed service boundary.
 
 ```text
 Human request
-     │
-     ▼
-┌───────────────┐
-│      LLM      │  user-selected / provider-independent
-└───────┬───────┘
-        │
-        │ ExecutionGraph
-        ▼
+      │
+      ▼
+┌───────────────────┐
+│       LLM         │
+│ semantic reasoning│
+└─────────┬─────────┘
+          │
+          │ ExecutionGraph
+          ▼
 ┌───────────────────┐
 │  Plan Compiler    │
+│ semantic → runtime│
 └─────────┬─────────┘
           │
           │ RuntimePlan
           ▼
 ┌───────────────────┐
 │  Rust Scheduler   │
+│ deterministic     │
+│ execution         │
+└─────────┬─────────┘
+          │
+          │ typed calls
+          ▼
+┌───────────────────┐
+│    Call Plane     │
+│ gRPC service      │
+│ boundary          │
 └─────────┬─────────┘
           │
           ▼
-   Tools / Daemons
+┌────────────────────────────┐
+│ Tools / Daemons             │
+│ filesystem · printer · ...  │
+└────────────┬────────────────┘
+             │
+             │ result / status / failure
+             ▼
+        Runtime / Orchestrator
 ```
 
-The LLM is responsible for deciding **what should happen**. The runtime is responsible for deciding **how that work executes**.
+## Why Nano?
+
+Most agentic systems place tool execution directly inside an agent loop:
+
+```text
+LLM → tool → LLM → tool → LLM → ...
+```
+
+Nano instead treats agentic reasoning and execution as separate systems:
+
+```text
+                 semantic layer
+                       │
+                       ▼
+              ┌────────────────┐
+              │ ExecutionGraph │
+              └───────┬────────┘
+                      │
+                strict IR boundary
+                      │
+                      ▼
+               ┌─────────────┐
+               │ RuntimePlan │
+               └──────┬──────┘
+                      │
+             deterministic layer
+                      │
+                      ▼
+               ┌─────────────┐
+               │  Scheduler  │
+               └──────┬──────┘
+                      │
+                 call boundary
+                      │
+                      ▼
+               ┌─────────────┐
+               │  Call Plane │
+               └──────┬──────┘
+                      │
+                      ▼
+                 real systems
+```
+
+This separation provides the foundation for:
+
+- **LLM-provider independence**
+- **strict intermediary representations**
+- **deterministic execution**
+- **typed tool boundaries**
+- **concurrent execution**
+- **structured failure propagation**
+- **observable execution**
+- **long-running work**
+- **runtime recovery**
+- **distributed tool execution**
+- **model-driven replanning only when semantic intervention is necessary**
+
+The ideas are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/DESIGN.md](docs/DESIGN.md), the
+research position in [docs/NOVELTY.md](docs/NOVELTY.md) and the plan in [docs/ROADMAP.md](docs/ROADMAP.md).
+[docs/components.md](docs/components.md) describes what is built.
 
 ## Quick start
 

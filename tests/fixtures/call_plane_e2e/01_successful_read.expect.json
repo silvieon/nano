@@ -1,0 +1,12 @@
+{
+  "plan": "SUCCEEDED",
+  "tasks": {
+    "read-file": {
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "output": {
+        "content": "hello from corpus\n"
+      }
+    }
+  }
+}

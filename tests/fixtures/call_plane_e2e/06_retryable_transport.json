@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "unreachable-http",
+      "service": "web-search",
+      "operation": "fetch",
+      "arguments": {
+        "url": "http://127.0.0.1:1/unreachable"
+      },
+      "depends_on": [],
+      "timeout_ms": 3000,
+      "retry_limit": 1
+    }
+  ]
+}

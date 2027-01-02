@@ -1,0 +1,19 @@
+{
+  "plan": "SUCCEEDED",
+  "tasks": {
+    "read-a": {
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "output": {
+        "content": "A\n"
+      }
+    },
+    "read-b": {
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "output": {
+        "content": "B\n"
+      }
+    }
+  }
+}

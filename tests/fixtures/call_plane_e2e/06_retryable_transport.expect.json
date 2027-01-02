@@ -1,0 +1,11 @@
+{
+  "plan": "FAILED",
+  "tasks": {
+    "unreachable-http": {
+      "state": "FAILED",
+      "attempts": 2,
+      "error": "UNAVAILABLE",
+      "retryable": true
+    }
+  }
+}
