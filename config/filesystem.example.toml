@@ -1,0 +1,34 @@
+# NANO_FILESYSTEM_CONFIG=config/filesystem.example.toml python -m nano_fs
+[filesystem]
+roots = { workspace = "./workspace", archive = "./archive" }
+default_root = "workspace"
+read_only_roots = ["archive"]
+max_read_bytes = 1048576
+allow_delete = true
+
+# Local <-> remote transfer is off unless enabled here AND allowed per remote.
+[transfer]
+allow_push = false        # local  -> remote
+allow_pull = false        # remote -> local
+allow_url_pull = false    # arbitrary http(s) URLs as pull sources
+max_transfer_bytes = 0    # 0 = unlimited
+
+[remotes.share]
+kind = "local"            # mounted share / UNC path / NFS
+root = "//fileserver/share"
+
+[remotes.nas]
+kind = "sftp"             # requires: pip install 'nano-fs-daemon[sftp]'
+host = "nas.lan"
+username = "nano"
+key_file = "~/.ssh/nano_nas"
+root = "/srv/share"
+allow_push = true
+allow_pull = true
+
+[remotes.bucket]
+kind = "http"
+base_url = "https://files.example.com/nano"
+token_env = "BUCKET_TOKEN"   # secret read from the environment, never inline
+upload_method = "PUT"
+allow_pull = false

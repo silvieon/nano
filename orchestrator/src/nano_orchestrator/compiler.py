@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .graph_utils import find_cycle_members, iter_refs
 from .models import ExecutionGraph, RuntimePlan, RuntimeTask
 
 
@@ -10,42 +11,25 @@ class PlanCompileError(ValueError):
 
 
 def _collect_task_refs(value: Any, known: set[str]) -> set[str]:
-    """Collect canonical semantic task references from arguments.
+    """Collect canonical ``{"ref": "task_id"}`` references from arguments.
 
-    Nano has exactly one dependency-bearing argument form:
-
-        {"ref": "task_id"}
-
-    Everything else is ordinary argument data. In particular, bare strings,
-    ``source`` fields, nested ``id`` fields, and template/interpolation syntax
-    are never interpreted as task references.
+    Everything else is ordinary argument data: bare strings, ``source``
+    fields, nested ``id`` fields and template syntax are never references.
     """
     refs: set[str] = set()
 
-    if isinstance(value, dict):
-        if "ref" in value:
-            ref = value["ref"]
+    for ref in iter_refs(value):
+        if not isinstance(ref, str):
+            raise PlanCompileError(
+                "task reference field 'ref' must contain a string"
+            )
 
-            if not isinstance(ref, str):
-                raise PlanCompileError(
-                    "task reference field 'ref' must contain a string"
-                )
+        if ref not in known:
+            raise PlanCompileError(
+                f"task reference {ref!r} points to an unknown node"
+            )
 
-            if ref not in known:
-                raise PlanCompileError(
-                    f"task reference {ref!r} points to an unknown node"
-                )
-
-            refs.add(ref)
-
-        for child in value.values():
-            refs.update(_collect_task_refs(child, known))
-
-        return refs
-
-    if isinstance(value, list):
-        for child in value:
-            refs.update(_collect_task_refs(child, known))
+        refs.add(ref)
 
     return refs
 
@@ -72,13 +56,7 @@ def compile_execution_graph(graph: ExecutionGraph) -> RuntimePlan:
                 f"{sorted(missing)}"
             )
 
-        if node.id in explicit:
-            raise PlanCompileError(
-                f"node {node.id!r} depends on itself"
-            )
-
-        referenced = _collect_task_refs(node.arguments, known)
-        deps = explicit | referenced
+        deps = explicit | _collect_task_refs(node.arguments, known)
 
         if node.id in deps:
             raise PlanCompileError(
@@ -87,31 +65,7 @@ def compile_execution_graph(graph: ExecutionGraph) -> RuntimePlan:
 
         dependencies[node.id] = deps
 
-    remaining = {
-        node_id: set(deps)
-        for node_id, deps in dependencies.items()
-    }
-
-    ready = [
-        node_id
-        for node_id, deps in remaining.items()
-        if not deps
-    ]
-
-    visited: list[str] = []
-
-    while ready:
-        current = ready.pop()
-        visited.append(current)
-
-        for node_id, deps in remaining.items():
-            if current in deps:
-                deps.remove(current)
-
-                if not deps:
-                    ready.append(node_id)
-
-    if len(visited) != len(graph.nodes):
+    if find_cycle_members(dependencies):
         raise PlanCompileError(
             "execution graph contains a dependency cycle"
         )
@@ -127,6 +81,7 @@ def compile_execution_graph(graph: ExecutionGraph) -> RuntimePlan:
                 depends_on=sorted(dependencies[node.id]),
                 timeout_ms=node.timeout_ms,
                 retry_limit=node.retry_limit,
+                object_key=node.object_key,
             )
             for node in graph.nodes
         ],

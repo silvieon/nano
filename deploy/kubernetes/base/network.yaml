@@ -1,0 +1,88 @@
+# nano-network: discovery / identification / queries on allowed networks.
+# Set NANO_NET_ALLOWED to your LAN (e.g. 192.168.1.0/24). TCP probes work from the pod
+# network; for SSDP/mDNS (multicast) run it with hostNetwork: true in an overlay.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nano-network
+  labels:
+    app.kubernetes.io/name: nano-network
+spec:
+  # Headless: every pod gets a stable DNS name
+  # (nano-network-<ordinal>.nano-network.nano.svc.cluster.local), which is how
+  # the runtime addresses each durable-object shard directly.
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app.kubernetes.io/name: nano-network
+  ports:
+    - name: grpc
+      port: 50065
+      targetPort: grpc
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nano-network
+spec:
+  serviceName: nano-network
+  replicas: 1
+  # Shards are independent; start/stop them in parallel.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nano-network
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nano-network
+        app.kubernetes.io/component: tool-daemon
+        nano.dev/daemon: "true"
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: daemon
+          image: nano/daemons
+          args: ["-m", "nano_network"]
+          env:
+            - { name: NANO_DAEMON_ADDR, value: "0.0.0.0:50065" }
+            - { name: NANO_DAEMON_STATE_DIR, value: /var/lib/nano/state }
+            - { name: NANO_HEARTBEAT_INTERVAL, value: "5" }
+            - { name: NANO_NET_ALLOWED, value: "auto" }
+          ports:
+            - { name: grpc, containerPort: 50065 }
+          readinessProbe:
+            grpc: { port: 50065 }
+            periodSeconds: 5
+          livenessProbe:
+            grpc: { port: 50065 }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: state, mountPath: /var/lib/nano }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  # Per-pod durable storage: the daemon journal (executions + events) and
+  # durable-object key/value storage live here and survive pod restarts.
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 1Gi }

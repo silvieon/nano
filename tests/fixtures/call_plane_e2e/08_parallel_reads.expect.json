@@ -1,1 +1,19 @@
-{"outcome":"success","exit_code":0,"require_trace":["START    read-a  [filesystem:read]","START    read-b  [filesystem:read]","DONE     read-a","DONE     read-b","scheduler: plan complete"]}
+{
+  "plan": "SUCCEEDED",
+  "tasks": {
+    "read-a": {
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "output": {
+        "content": "A\n"
+      }
+    },
+    "read-b": {
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "output": {
+        "content": "B\n"
+      }
+    }
+  }
+}

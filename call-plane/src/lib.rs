@@ -1,64 +1,22 @@
-pub mod node;
-pub mod server;
-pub mod tools;
+//! Nano call plane: transport between the scheduler and tool daemons.
+//!
+//! * [`registry`] — which endpoints serve which service (static config,
+//!   Kubernetes StatefulSet expansion, daemon self-registration).
+//! * [`routing`] — durable-object placement: every `object_key` maps to
+//!   exactly one replica via rendezvous hashing.
+//! * [`executor`] — the scheduler `Executor` that drives `ToolService`
+//!   over gRPC, re-attaching across transport failures.
 
-pub mod proto {
-    tonic::include_proto!("nano.v1");
-}
+// `tonic::Status` is large; returning it by value is the tonic convention.
+#![allow(clippy::result_large_err)]
 
-use std::time::Duration;
+pub mod auth;
+pub mod config;
+pub mod executor;
+pub mod registry;
+pub mod routing;
 
-use serde_json::Value;
-
-#[derive(Debug, Clone)]
-pub struct ToolContext {
-    pub call_id: String,
-    pub task_id: String,
-    pub timeout: Duration,
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolError {
-    pub category: String,
-    pub code: String,
-    pub message: String,
-    pub retryable: bool,
-    pub details: Value,
-}
-
-impl ToolError {
-    pub fn invalid_argument(message: impl Into<String>) -> Self {
-        Self { category: "semantic".into(), code: "INVALID_ARGUMENT".into(), message: message.into(), retryable: false, details: Value::Null }
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self { category: "execution".into(), code: "NOT_FOUND".into(), message: message.into(), retryable: false, details: Value::Null }
-    }
-
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self { category: "transport".into(), code: "NODE_UNAVAILABLE".into(), message: message.into(), retryable: true, details: Value::Null }
-    }
-
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self { category: "execution".into(), code: "INTERNAL".into(), message: message.into(), retryable: false, details: Value::Null }
-    }
-}
-
-#[async_trait::async_trait]
-pub trait Tool: Send + Sync {
-    fn service(&self) -> &'static str;
-    fn operation(&self) -> &'static str;
-    fn description(&self) -> &'static str;
-    fn input_schema(&self) -> &'static str;
-    fn output_schema(&self) -> &'static str;
-    fn long_running(&self) -> bool { false }
-    fn supports_progress(&self) -> bool { false }
-    fn supports_heartbeat(&self) -> bool { false }
-    fn supports_cancel(&self) -> bool { false }
-
-    async fn execute(
-        &self,
-        ctx: ToolContext,
-        arguments: Value,
-    ) -> Result<Value, ToolError>;
-}
+pub use auth::InternalAuth;
+pub use config::{RuntimeConfig, ServiceConfig, StatefulSetRef};
+pub use executor::GrpcExecutor;
+pub use registry::{Registry, ServiceRecord, ServiceSource};

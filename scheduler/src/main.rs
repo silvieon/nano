@@ -1,413 +1,205 @@
-mod call_plane;
+//! `nano-scheduler` CLI: run a RuntimePlan from stdin against the simulated
+//! executor and print a human-readable trace (or JSON lines with `--json`).
+//!
+//! Real tool execution goes through `nano-runtime`, which embeds the same
+//! engine with the gRPC call plane.
+
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{self, Read},
     sync::Arc,
-    time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, time::sleep};
+use nano_scheduler::{
+    sim::SimulatedExecutor, Engine, EngineConfig, EngineEvent, PlanState, RuntimePlan,
+};
+use tokio::sync::mpsc;
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct RuntimePlan {
-    version: u32,
-    tasks: Vec<RuntimeTask>,
+struct Args {
+    json: bool,
+    config: EngineConfig,
+    sim_delay_ms: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct RuntimeTask {
-    id: String,
-    service: String,
-    operation: String,
-
-    #[serde(default)]
-    arguments: serde_json::Value,
-
-    #[serde(default)]
-    depends_on: Vec<String>,
-
-    #[serde(default = "default_timeout")]
-    timeout_ms: u64,
-
-    #[serde(default)]
-    retry_limit: u32,
-}
-
-fn default_timeout() -> u64 {
-    30_000
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Pending,
-    Ready,
-    Running,
-    Succeeded,
-    Failed,
-}
-
-#[derive(Debug, Clone)]
-struct RuntimeState {
-    states: Arc<Mutex<HashMap<String, State>>>,
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        json: false,
+        config: EngineConfig {
+            retry_backoff_base_ms: 0,
+            ..Default::default()
+        },
+        sim_delay_ms: std::env::var("NANO_SIM_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or(format!("{name} requires a value"));
+        match arg.as_str() {
+            "--json" => args.json = true,
+            "--fail-fast" => args.config.fail_fast = true,
+            "--max-concurrency" => {
+                args.config.max_concurrency = value("--max-concurrency")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--service-limit" => {
+                // --service-limit printer=1
+                let v = value("--service-limit")?;
+                let (svc, n) = v.split_once('=').ok_or("expected SERVICE=N")?;
+                args.config
+                    .service_limits
+                    .insert(svc.to_string(), n.parse().map_err(|e| format!("{e}"))?);
+            }
+            "--retry-backoff-ms" => {
+                args.config.retry_backoff_base_ms = value("--retry-backoff-ms")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--sim-delay-ms" => {
+                args.sim_delay_ms = value("--sim-delay-ms")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: nano-scheduler [--json] [--fail-fast] [--max-concurrency N] \
+                     [--service-limit SVC=N] [--retry-backoff-ms MS] [--sim-delay-ms MS] < plan.json"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(args)
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut input = String::new();
-    io::stdin().read_to_string(&mut input)?;
+async fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("nano-scheduler: {e}");
+            std::process::exit(2);
+        }
+    };
 
-    if input.trim().is_empty() {
+    let mut input = String::new();
+    if io::stdin().read_to_string(&mut input).is_err() || input.trim().is_empty() {
         eprintln!("usage: cat runtime-plan.json | nano-scheduler");
         std::process::exit(2);
     }
 
-    let plan: RuntimePlan = serde_json::from_str(&input)?;
-    validate_plan(&plan)?;
-
-    println!("=== nano scheduler ===");
-    println!("plan version: {}", plan.version);
-    println!("tasks: {}", plan.tasks.len());
-    println!(
-        "execution: {}",
-        if std::env::var_os("NANO_CALL_PLANE_ADDR").is_some() {
-            "call-plane"
-        } else {
-            "simulation"
+    let plan: RuntimePlan = match serde_json::from_str(&input) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("nano-scheduler: invalid plan JSON: {e}");
+            std::process::exit(2);
         }
-    );
-    println!();
-
-    let state = RuntimeState {
-        states: Arc::new(Mutex::new(
-            plan.tasks
-                .iter()
-                .map(|task| (task.id.clone(), State::Pending))
-                .collect(),
-        )),
     };
 
-    let tasks = Arc::new(plan.tasks);
-    let mut handles = Vec::new();
-
-    loop {
-        /*
-         * Take one consistent snapshot of scheduler state.
-         *
-         * This snapshot is used only for deciding which pending tasks
-         * have satisfied dependencies.
-         */
-        let snapshot = state.states.lock().await.clone();
-
-        /*
-         * If every task succeeded, the plan is complete.
-         */
-        if snapshot
-            .values()
-            .all(|state| matches!(state, State::Succeeded))
-        {
-            break;
-        }
-
-        /*
-         * A failed task currently terminates the plan.
-         *
-         * Failure propagation/fallback semantics can be expanded later.
-         */
-        if snapshot
-            .values()
-            .any(|state| matches!(state, State::Failed))
-        {
-            println!("scheduler: stopping because a task failed");
-
-            for handle in handles {
-                handle.await?;
-            }
-
-            return Err("scheduler: task failure".into());
-        }
-
-        /*
-         * Determine all tasks that can move from PENDING -> READY
-         * using the same state snapshot.
-         */
-        let mut promoted = Vec::new();
-
-        for task in tasks.iter() {
-            if snapshot.get(&task.id) != Some(&State::Pending) {
-                continue;
-            }
-
-            let deps_ready = task
-                .depends_on
-                .iter()
-                .all(|dep| snapshot.get(dep) == Some(&State::Succeeded));
-
-            if deps_ready {
-                promoted.push(task.id.clone());
-            }
-        }
-
-        /*
-         * Apply all promotions together.
-         */
-        if !promoted.is_empty() {
-            let mut states = state.states.lock().await;
-
-            for task_id in &promoted {
-                states.insert(task_id.clone(), State::Ready);
-                println!("READY    {}", task_id);
-            }
-        }
-
-        /*
-         * Take a fresh snapshot after dependency promotion.
-         *
-         * This is important: the launch decision should observe the
-         * state changes we just made rather than the old snapshot.
-         */
-        let ready_snapshot = state.states.lock().await.clone();
-
-        let mut launched = false;
-
-        for task in tasks.iter() {
-            if ready_snapshot.get(&task.id) != Some(&State::Ready) {
-                continue;
-            }
-
-            launched = true;
-
-            /*
-             * Claim the task before spawning it so another scheduler
-             * iteration cannot launch the same task again.
-             */
-            {
-                let mut states = state.states.lock().await;
-
-                if states.get(&task.id) != Some(&State::Ready) {
-                    continue;
-                }
-
-                states.insert(task.id.clone(), State::Running);
-            }
-
-            let task = task.clone();
-            let state_clone = state.clone();
-
-            handles.push(tokio::spawn(async move {
-                println!(
-                    "START    {}  [{}:{}]",
-                    task.id,
-                    task.service,
-                    task.operation
-                );
-
-                if !task.depends_on.is_empty() {
-                    println!(
-                        "         depends_on: {:?}",
-                        task.depends_on
-                    );
-                }
-
-                if task.arguments != serde_json::Value::Null
-                    && task.arguments != serde_json::json!({})
-                {
-                    println!("         args: {}", task.arguments);
-                }
-
-                let live_address = std::env::var("NANO_CALL_PLANE_ADDR").ok();
-                let outcomes = simulated_outcomes(&task.arguments);
-                let mut attempt = 0usize;
-
-                loop {
-                    attempt += 1;
-
-                    println!("ATTEMPT  {}  #{}", task.id, attempt);
-
-                    let result = if let Some(address) = &live_address {
-                        call_plane::execute(
-                            address,
-                            &task.id,
-                            &task.service,
-                            &task.operation,
-                            &task.arguments,
-                            task.timeout_ms,
-                        )
-                        .await
-                        .map_err(|failure| (failure.code, failure.message, failure.retryable))
-                    } else {
-                        sleep(Duration::from_millis(250)).await;
-                        let outcome = outcomes.get(attempt - 1).map(String::as_str).unwrap_or("success");
-                        if outcome == "success" {
-                            Ok(serde_json::json!({"simulated": true}))
-                        } else {
-                            Err((
-                                "SIMULATED_FAILURE".to_string(),
-                                format!("simulated {} failure", simulated_failure_class(&task.arguments)),
-                                simulated_failure_class(&task.arguments) == "transient",
-                            ))
-                        }
-                    };
-
-                    match result {
-                        Ok(output) => {
-                            println!("OUTPUT   {}  {}", task.id, output);
-                            state_clone.states.lock().await.insert(task.id.clone(), State::Succeeded);
-                            println!("DONE     {}", task.id);
-                            break;
-                        }
-                        Err((code, message, retryable)) => {
-                            println!("FAIL     {}  attempt={} code={} retryable={} message={}", task.id, attempt, code, retryable, message);
-                            let retries_used = (attempt - 1) as u32;
-                            if retryable && retries_used < task.retry_limit {
-                                println!("RETRY    {}  next_attempt={} remaining={}", task.id, attempt + 1, task.retry_limit - retries_used);
-                                continue;
-                            }
-                            state_clone.states.lock().await.insert(task.id.clone(), State::Failed);
-                            println!("FAILED   {}", task.id);
-                            break;
-                        }
-                    }
-                }
-            }));
-        }
-
-        /*
-         * Nothing launched means we need to determine whether we're
-         * genuinely deadlocked or simply waiting for running work.
-         */
-                if !launched {
-            let snapshot = state.states.lock().await.clone();
-
-            let running = snapshot
-                .values()
-                .any(|s| matches!(s, State::Running));
-
-            let ready = snapshot
-                .values()
-                .any(|s| matches!(s, State::Ready));
-
-            let pending: Vec<_> = snapshot
-                .iter()
-                .filter(|(_, s)| **s == State::Pending)
-                .map(|(id, _)| id.clone())
-                .collect();
-
-            // A task may have completed concurrently with the snapshot used
-            // for promotion above. Re-check dependency satisfaction against
-            // this fresh state before declaring deadlock.
-            let promotable = tasks.iter().any(|task| {
-                snapshot.get(&task.id) == Some(&State::Pending)
-                    && task
-                        .depends_on
-                        .iter()
-                        .all(|dep| snapshot.get(dep) == Some(&State::Succeeded))
-            });
-
-            if !pending.is_empty() && !running && !ready && !promotable {
-                return Err(
-                    format!(
-                        "scheduler deadlock; pending tasks: {:?}",
-                        pending
-                    )
-                    .into(),
-                );
-            }
-        }
-
-        sleep(Duration::from_millis(25)).await;
-    }
-
-    /*
-     * All tasks reached SUCCEEDED, but wait for every spawned task
-     * before exiting.
-     */
-    for handle in handles {
-        handle.await?;
-    }
-
-    println!();
-    println!("scheduler: plan complete");
-
-    Ok(())
-}
-
-fn simulated_outcomes(
-    arguments: &serde_json::Value,
-) -> Vec<String> {
-    let Some(simulate) = arguments.get("simulate") else {
-        return vec!["success".to_string()];
-    };
-
-    if let Some(outcomes) = simulate
-        .get("outcomes")
-        .and_then(|value| value.as_array())
-    {
-        return outcomes
-            .iter()
-            .filter_map(|value| {
-                value.as_str().map(str::to_string)
-            })
-            .collect();
-    }
-
-    if let Some(outcome) = simulate
-        .get("outcome")
-        .and_then(|value| value.as_str())
-    {
-        return vec![outcome.to_string()];
-    }
-
-    vec!["success".to_string()]
-}
-
-fn simulated_failure_class(
-    arguments: &serde_json::Value,
-) -> &str {
-    arguments
-        .get("simulate")
-        .and_then(|value| value.get("failure_class"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("transient")
-}
-
-fn validate_plan(
-    plan: &RuntimePlan,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let ids: HashSet<&str> = plan
+    let tasks: HashMap<String, nano_scheduler::RuntimeTask> = plan
         .tasks
         .iter()
-        .map(|task| task.id.as_str())
+        .map(|t| (t.id.clone(), t.clone()))
         .collect();
 
-    if ids.len() != plan.tasks.len() {
-        return Err("duplicate task IDs".into());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let executor = Arc::new(SimulatedExecutor::new(args.sim_delay_ms));
+    let (engine, _handle) = match Engine::new("cli", plan.clone(), executor, args.config, tx) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("nano-scheduler: invalid plan: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    if !args.json {
+        println!("=== nano scheduler ===");
+        println!("plan version: {}", plan.version);
+        println!("tasks: {}", plan.tasks.len());
+        println!();
     }
 
-    for task in &plan.tasks {
-        for dep in &task.depends_on {
-            if !ids.contains(dep.as_str()) {
-                return Err(
-                    format!(
-                        "unknown dependency: {} -> {}",
-                        task.id,
-                        dep
-                    )
-                    .into(),
-                );
-            }
+    let runner = tokio::spawn(engine.run());
 
-            if dep == &task.id {
-                return Err(
-                    format!(
-                        "self dependency: {}",
-                        task.id
-                    )
-                    .into(),
-                );
+    let mut failed = Vec::new();
+    let mut skipped = Vec::new();
+    while let Some(event) = rx.recv().await {
+        if args.json {
+            println!("{}", serde_json::to_string(&event).unwrap_or_default());
+        } else {
+            print_trace(&event, &tasks);
+        }
+        match &event {
+            EngineEvent::Failed { task_id, .. } => failed.push(task_id.clone()),
+            EngineEvent::Skipped { task_id, .. } | EngineEvent::Cancelled { task_id, .. } => {
+                skipped.push(task_id.clone())
             }
+            EngineEvent::PlanFinished { .. } => break,
+            _ => {}
         }
     }
 
-    Ok(())
+    let report = runner.await.expect("engine task panicked");
+
+    if !args.json {
+        println!();
+        match report.state {
+            PlanState::Succeeded => println!("scheduler: plan complete"),
+            PlanState::Failed => {
+                println!("scheduler: plan failed; failed: {failed:?} not run: {skipped:?}")
+            }
+            PlanState::Cancelled => println!("scheduler: plan cancelled"),
+        }
+    }
+
+    std::process::exit(match report.state {
+        PlanState::Succeeded => 0,
+        _ => 1,
+    });
+}
+
+fn print_trace(event: &EngineEvent<()>, tasks: &HashMap<String, nano_scheduler::RuntimeTask>) {
+    match event {
+        EngineEvent::Ready { task_id } => println!("READY    {task_id}"),
+        EngineEvent::Started {
+            task_id, attempt, ..
+        } => {
+            if *attempt == 1 {
+                let task = &tasks[task_id];
+                println!(
+                    "START    {}  [{}:{}]",
+                    task_id, task.service, task.operation
+                );
+                if !task.depends_on.is_empty() {
+                    println!("         depends_on: {:?}", task.depends_on);
+                }
+                if !task.arguments.is_null() && task.arguments != serde_json::json!({}) {
+                    println!("         args: {}", task.arguments);
+                }
+            }
+            println!("ATTEMPT  {task_id}  #{attempt}");
+        }
+        EngineEvent::AttemptFailed {
+            task_id,
+            attempt,
+            error,
+        } => println!(
+            "FAIL     {task_id}  attempt={attempt} class={}",
+            error.class.as_str()
+        ),
+        EngineEvent::RetryScheduled {
+            task_id,
+            next_attempt,
+            remaining,
+            ..
+        } => println!("RETRY    {task_id}  next_attempt={next_attempt} remaining={remaining}"),
+        EngineEvent::Succeeded { task_id, .. } => println!("DONE     {task_id}"),
+        EngineEvent::Failed { task_id, .. } => println!("FAILED   {task_id}"),
+        EngineEvent::Skipped { task_id, cause } => println!("SKIPPED  {task_id}  ({cause})"),
+        EngineEvent::Cancelled { task_id, reason } => println!("CANCEL   {task_id}  ({reason})"),
+        EngineEvent::Tool { .. } | EngineEvent::PlanFinished { .. } => {}
+    }
 }

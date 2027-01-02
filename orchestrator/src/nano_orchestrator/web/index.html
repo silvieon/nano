@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Nano</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body class="loading">
+
+<div id="signin" hidden>
+  <form id="signin-form" class="card">
+    <h1>Nano</h1>
+    <p class="muted">This server needs its access token. On the machine that runs Nano,
+      <code>nanoctl server info</code> shows it.</p>
+    <label for="signin-token">Access token</label>
+    <input id="signin-token" type="password" autocomplete="current-password" spellcheck="false" required>
+    <p id="signin-error" class="error-text" role="alert"></p>
+    <button class="primary" type="submit">Sign in</button>
+    <p class="muted small">The token stays in this browser.</p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <aside id="sidebar" aria-label="Navigation">
+    <div class="brand"><span class="dot" data-health></span>Nano<small id="health-text"></small></div>
+    <nav id="nav">
+      <a href="#chat" data-view="chat">Chat</a>
+      <a href="#activity" data-view="activity">Activity</a>
+      <a href="#agents" data-view="agents">Agents <span class="badge" id="agents-badge" hidden></span></a>
+      <a href="#scheduled" data-view="scheduled">Scheduled</a>
+      <a href="#usage" data-view="usage">Usage</a>
+      <a href="#tools" data-view="tools">Tools</a>
+    </nav>
+    <div class="side-head"><span>Conversations</span><button id="new" type="button">New</button></div>
+    <div id="chats"></div>
+    <div class="side-foot">
+      <a href="../docs" target="_blank" rel="noopener">API docs</a>
+      <button id="signout" class="link" type="button" hidden>Sign out</button>
+    </div>
+  </aside>
+  <div id="scrim"></div>
+
+  <main>
+    <div class="topbar">
+      <button id="menu" type="button" aria-label="Menu" aria-controls="sidebar" aria-expanded="false">☰</button>
+      <span class="dot" data-health></span><strong id="topbar-title">Nano</strong>
+    </div>
+
+    <section id="view-chat" class="view">
+      <div id="log"><div class="thread" id="thread"></div></div>
+      <form id="composer-form">
+        <div class="composer">
+          <textarea id="input" rows="1" placeholder="Ask Nano to do something…" aria-label="Message" autocomplete="off"></textarea>
+          <button id="send" class="primary" type="submit">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="view-activity" class="view page" hidden>
+      <header><h1>Activity</h1><p class="muted">What each layer handed to the next, as the typed objects Nano works with.
+        Refused means a check stopped it before it could do anything.</p></header>
+      <p class="notice" role="status" hidden></p>
+      <div id="runs-list"></div>
+      <div id="run" hidden>
+        <p><a href="#activity">All activity</a></p>
+        <div id="run-head"></div>
+        <div class="filters">
+          <label>Show <select id="run-who"></select></label>
+          <label class="check"><input type="checkbox" id="run-refused"> Refused only</label>
+        </div>
+        <div id="run-actions"></div>
+      </div>
+    </section>
+
+    <section id="view-agents" class="view page" hidden>
+      <header><h1>Agents</h1><p class="muted">Sub-agents that Nano started, and what each one did.</p></header>
+      <p class="notice" role="status" hidden></p>
+      <div id="agents-list"></div>
+    </section>
+
+    <section id="view-scheduled" class="view page" hidden>
+      <header class="with-action">
+        <div><h1>Scheduled</h1><p class="muted">Jobs a sub-agent does later or regularly, in the server's local time.</p></div>
+        <button id="schedule-new" class="primary" type="button">New task</button>
+      </header>
+      <p class="notice" role="status" hidden></p>
+      <form id="schedule-form" class="card" hidden>
+        <label>Name <input name="name" maxlength="48" required placeholder="morning-news"></label>
+        <label>What should Nano do? <textarea name="goal" rows="3" maxlength="8000" required
+          placeholder="Look up the news on fusion power and write a five-line summary to news.md"></textarea></label>
+        <div class="fields">
+          <label>When
+            <select name="kind">
+              <option value="daily">Every day</option>
+              <option value="weekdays">Monday to Friday</option>
+              <option value="weekly">Every week</option>
+              <option value="every">Every few minutes</option>
+              <option value="once">Once</option>
+              <option value="cron">Cron expression</option>
+            </select>
+          </label>
+          <label data-for="weekly">Day
+            <select name="day">
+              <option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option>
+              <option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option>
+              <option value="0">Sunday</option>
+            </select>
+          </label>
+          <label data-for="daily weekdays weekly">Time <input name="time" type="time" value="08:00"></label>
+          <label data-for="every">Minutes <input name="minutes" type="number" min="5" value="60"></label>
+          <label data-for="once">Date and time <input name="at" type="datetime-local"></label>
+          <label data-for="cron">minute hour day month weekday <input name="cron" placeholder="30 8 * * 1-5" spellcheck="false"></label>
+        </div>
+        <p class="muted small">It runs with nobody to ask, so it can't use printers or other devices, act on websites, or schedule more tasks.</p>
+        <p id="schedule-error" class="error-text" role="alert"></p>
+        <div class="row"><button type="button" id="schedule-cancel">Cancel</button><button class="primary" type="submit">Save</button></div>
+      </form>
+      <div id="schedule-list"></div>
+    </section>
+
+    <section id="view-usage" class="view page" hidden>
+      <header><h1>Usage</h1><p class="muted">Tokens the planning model read and wrote, sub-agents included.</p></header>
+      <div class="filters"><label>Period
+        <select id="usage-days"><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option></select>
+      </label></div>
+      <p class="notice" role="status" hidden></p>
+      <div id="usage-body"></div>
+    </section>
+
+    <section id="view-tools" class="view page" hidden>
+      <header><h1>Tools</h1><p class="muted">What is running on this server, and the last plans it ran.</p></header>
+      <p class="notice" role="status" hidden></p>
+      <div id="tools-list"></div>
+      <h2>Recent plans</h2>
+      <div id="plans-list"></div>
+    </section>
+  </main>
+</div>
+
+<dialog id="signout-dlg" aria-labelledby="signout-title">
+  <form method="dialog">
+    <h2 id="signout-title">Sign out</h2>
+    <label class="check"><input type="checkbox" id="signout-chats"> Also delete the conversations stored in this browser</label>
+    <div class="row"><button value="cancel">Cancel</button><button class="primary" value="ok">Sign out</button></div>
+  </form>
+</dialog>
+<div id="tooltip" role="tooltip" hidden></div>
+<noscript>Nano's console needs JavaScript.</noscript>
+</body>
+</html>

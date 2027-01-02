@@ -2,22 +2,19 @@
 
 Each case contains:
 
-- `*.md` — natural-language user request
-- `*.json` — deterministic LLM response (`ExecutionGraph` JSON)
-- `*.expect.json` — observable end-to-end contract
+- `*.md`: the user's request in natural language
+- `*.json`: the model's answer, fixed (`ExecutionGraph` JSON)
+- `*.expect.json`: the outcome of the plan and of each task: state, attempts, error, output
 
-The corpus exercises:
+A case runs through the whole stack:
 
 ```text
-NL input
-  -> orchestrator planning
-  -> ExecutionGraph
-  -> RuntimePlan
-  -> Rust scheduler
-  -> gRPC call plane
-  -> real tool
-  -> scheduler outcome
-  -> test-level normalized execution outcome
+request -> planning -> ExecutionGraph -> RuntimePlan -> nano-runtime -> gRPC -> tool daemon -> outcome
 ```
 
-The LLM is deterministic by design: the `.json` file replaces the model response while the `.md` remains the user-facing input. This makes failures attributable to planning/compiler/runtime behavior rather than model nondeterminism.
+The `.json` file replaces the model, so that a failure points at planning, compiling or running and not at
+the model.
+
+```bash
+pytest -q tests/distributed/test_corpus.py
+```

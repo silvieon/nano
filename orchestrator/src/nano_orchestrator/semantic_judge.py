@@ -1,8 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .models import ExecutionGraph
-
 
 class SemanticVerdict(StrEnum):
     PASS = "pass"

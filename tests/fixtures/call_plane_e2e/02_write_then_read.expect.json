@@ -1,13 +1,16 @@
 {
-  "outcome": "success",
-  "exit_code": 0,
-  "task": "read-file",
-  "require_trace": [
-    "START    write-file  [filesystem:write]",
-    "DONE     write-file",
-    "START    read-file  [filesystem:read]",
-    "OUTPUT   read-file  {\"content\":\"hello from the integration corpus\"}",
-    "DONE     read-file",
-    "scheduler: plan complete"
-  ]
+  "plan": "SUCCEEDED",
+  "tasks": {
+    "write-file": {
+      "state": "SUCCEEDED",
+      "attempts": 1
+    },
+    "read-file": {
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "output": {
+        "content": "hello from the integration corpus"
+      }
+    }
+  }
 }

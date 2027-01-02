@@ -1,40 +1,17 @@
 # Call Plane
 
-The Nano call plane is the execution boundary between the deterministic scheduler and resource-owning tools/daemons.
+Rust library implementing Nano's transport between the scheduler and tool daemons.
 
-It owns:
+- `registry` — service → replica endpoints. Sources: static TOML/env config,
+  Kubernetes StatefulSet references (expanded to stable pod DNS names), and
+  daemon self-registration (`RegisterService`).
+- `routing` — durable-object placement. `owner(object_key, endpoints)` uses
+  rendezvous hashing: deterministic, coordination-free, and scaling N→N+1
+  replicas moves only ~1/(N+1) of keys.
+- `executor` — `GrpcExecutor`, the scheduler `Executor` for real daemons. It
+  streams `ExecuteStream`, forwards daemon events, re-attaches after
+  disconnects with `after_sequence`, reports unreachable owners as retryable
+  `UNAVAILABLE`, and sends `Control(CANCEL)` when an attempt is abandoned.
+- `config` — the `runtime.toml` schema shared with `nano-runtime`.
 
-- gRPC transport
-- request correlation
-- capability discovery
-- tool routing
-- structured execution errors
-- call lifecycle events
-- connection/lifecycle boundaries
-
-It does **not** decide task meaning, dependency ordering, or semantic retry policy.
-
-## Local development node
-
-The initial implementation runs a local node in the same process as the call-plane server. This keeps the first vertical slice easy to run while preserving the boundary that later remote daemons will use.
-
-Start it with:
-
-```bash
-cargo run --manifest-path call-plane/Cargo.toml
-```
-
-The default endpoint is `127.0.0.1:50051`.
-
-Set `NANO_FILESYSTEM_ROOT` to constrain filesystem tools to a particular directory.
-
-## Initial capabilities
-
-- `web.search`
-- `http.request`
-- `filesystem.read`
-- `filesystem.write`
-- `filesystem.list`
-- `filesystem.delete`
-
-The scheduler talks to capabilities by semantic name. Implementation details such as `curl`, `cat`, or a particular search provider are not exposed in the runtime plan.
+It does not perform semantic planning.

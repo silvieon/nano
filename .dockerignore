@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+!.env.example
+.venv
+.nano-state
+.nano-space
+workspace
+target
+**/__pycache__
+**/*.egg-info

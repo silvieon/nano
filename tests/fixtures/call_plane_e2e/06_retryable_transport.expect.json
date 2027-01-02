@@ -1,1 +1,11 @@
-{"outcome":"failure","exit_code":1,"task":"unreachable-http","error_code":"HTTP_REQUEST_FAILED","retryable":true,"attempts":2,"require_trace":["FAIL     unreachable-http  attempt=1 code=HTTP_REQUEST_FAILED retryable=true","RETRY    unreachable-http  next_attempt=2","FAIL     unreachable-http  attempt=2 code=HTTP_REQUEST_FAILED retryable=true","FAILED   unreachable-http"]}
+{
+  "plan": "FAILED",
+  "tasks": {
+    "unreachable-http": {
+      "state": "FAILED",
+      "attempts": 2,
+      "error": "UNAVAILABLE",
+      "retryable": true
+    }
+  }
+}

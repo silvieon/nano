@@ -1,17 +1,20 @@
 # Scheduler
 
-Rust async deterministic runtime.
+Rust, event-driven, deterministic DAG engine (`nano_scheduler` library) plus
+the `nano-scheduler` CLI.
 
-Owns DAG readiness, concurrency, fan-out/fan-in, retries, cancellation, deadlines, task state, and RPC invocation.
+Owns readiness, bounded concurrency (plan-wide and per service), retries with
+backoff by failure class, per-attempt timeouts, cancellation, failure
+propagation (`SKIPPED` dependents), `{"ref": ..., "field": ...}` data flow,
+and resume-after-restart. Execution is delegated to an `Executor`:
 
-Does not own LLM reasoning.
-
-## Live call-plane execution
-
-Set `NANO_CALL_PLANE_ADDR` to route scheduler tasks through the call plane:
+- `sim::SimulatedExecutor` — used by the CLI and the deterministic fixtures
+  (`simulate.outcomes`, `simulate.delay_ms`, `"hang"`, `"timeout"`, ...).
+- `nano_call_plane::GrpcExecutor` — real daemons, used by `nano-runtime`.
 
 ```bash
-NANO_CALL_PLANE_ADDR=127.0.0.1:50051 cargo run --manifest-path scheduler/Cargo.toml < runtime-plan.json
+cat plan.json | cargo run -q -p nano-scheduler -- [--json] [--fail-fast] \
+    [--max-concurrency N] [--service-limit SVC=N] [--sim-delay-ms MS]
 ```
 
-If the variable is unset, the existing deterministic simulation path remains available for compiler/scheduler tests.
+Does not own LLM reasoning.

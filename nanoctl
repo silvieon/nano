@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+# nanoctl: set up, run and use Nano (see tools/scripts/nanoctl.py).
+here="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$here/.venv/bin/python" ]; then py="$here/.venv/bin/python"
+elif [ -x "$here/.venv/Scripts/python.exe" ]; then py="$here/.venv/Scripts/python.exe"
+else py="$(command -v python3 || command -v python)"; fi
+exec "$py" "$here/tools/scripts/nanoctl.py" "$@"

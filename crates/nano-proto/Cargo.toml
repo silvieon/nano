@@ -1,0 +1,15 @@
+[package]
+name = "nano-proto"
+description = "Generated Rust bindings for Nano's protobuf contracts plus JSON <-> Struct helpers."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+serde_json.workspace = true
+tonic.workspace = true
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-build.workspace = true

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from pydantic import ValidationError
 
+from .catalog import ToolCatalog
 from .compiler import PlanCompileError, compile_execution_graph
 from .llm import LLMClient
 from .models import ExecutionGraph, RuntimePlan
@@ -17,7 +18,7 @@ class PlanningError(RuntimeError):
     def __init__(
         self,
         message: str,
-        context: "RepairContext",
+        context: RepairContext,
     ) -> None:
         super().__init__(message)
         self.context = context
@@ -79,6 +80,12 @@ def _format_repair_history(
             for failure in failures
         ]
     )
+
+
+def _with_catalog(prompt: str, catalog: ToolCatalog | None) -> str:
+    if catalog is None:
+        return prompt
+    return f"{catalog.render_for_prompt()}\nUSER REQUEST\n\n{prompt}"
 
 
 def _build_repair_prompt(
@@ -155,8 +162,15 @@ def plan_request(
     request: str,
     llm_client: LLMClient,
     max_repairs: int = 2,
+    catalog: ToolCatalog | None = None,
+    *,
+    allow_empty: bool = False,
 ) -> PlanningResult:
-    """Generate, validate, compile, and repair an execution graph."""
+    """Generate, validate, compile, and repair an execution graph.
+
+    When ``catalog`` is given, the deployed tools are rendered into every
+    prompt and graphs using unknown services/operations are repaired.
+    """
 
     context = RepairContext(request=request)
 
@@ -165,18 +179,25 @@ def plan_request(
     for attempt in range(max_repairs + 1):
         context.attempts = attempt + 1
 
-        if attempt == 0:
+        if attempt == 0 or graph is None:
+            # No usable graph yet (first attempt, or the previous output
+            # failed schema validation): plan from the request again.
             prompt = request
+            if context.failures:
+                prompt = (
+                    f"{request}\n\nPREVIOUS ATTEMPT FAILED\n\n"
+                    f"{_format_repair_history(context.failures)}"
+                )
         else:
-            assert graph is not None
-
-            current_validation = validate_execution_graph(graph)
+            current_validation = validate_execution_graph(graph, catalog, allow_empty=allow_empty)
 
             prompt = _build_repair_prompt(
                 context,
                 graph,
                 current_validation.failures,
             )
+
+        prompt = _with_catalog(prompt, catalog)
 
         try:
             graph = llm_client.generate_execution_graph(prompt)
@@ -209,7 +230,7 @@ def plan_request(
             graph = None
             continue
 
-        validation = validate_execution_graph(graph)
+        validation = validate_execution_graph(graph, catalog, allow_empty=allow_empty)
 
         if validation.status == "fail":
             context.failures.extend(validation.failures)
@@ -225,6 +246,8 @@ def plan_request(
 
         try:
             plan = compile_execution_graph(graph)
+            if catalog is not None:
+                catalog.extend_timeouts(plan)
 
         except PlanCompileError as exc:
             failure = _compiler_failure(exc)

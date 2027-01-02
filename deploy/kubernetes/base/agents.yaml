@@ -1,0 +1,98 @@
+# nano-agents: sub-agents. Each is a durable object keyed by its name, so the runtime
+# spreads them over the replicas and independent jobs run in parallel pods. They
+# plan with the same LLM as nano-api and act only through the runtime.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nano-agents
+  labels:
+    app.kubernetes.io/name: nano-agents
+spec:
+  # Headless: every pod gets a stable DNS name
+  # (nano-agents-<ordinal>.nano-agents.nano.svc.cluster.local), which is how
+  # the runtime addresses each durable-object shard directly.
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app.kubernetes.io/name: nano-agents
+  ports:
+    - name: grpc
+      port: 50069
+      targetPort: grpc
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nano-agents
+spec:
+  serviceName: nano-agents
+  replicas: 2   # keep in sync with runtime.yaml
+  # Shards are independent; start/stop them in parallel.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nano-agents
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nano-agents
+        app.kubernetes.io/component: tool-daemon
+        nano.dev/daemon: "true"
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: daemon
+          image: nano/daemons
+          args: ["-m", "nano_agents"]
+          env:
+            - { name: NANO_DAEMON_ADDR, value: "0.0.0.0:50069" }
+            - { name: NANO_DAEMON_STATE_DIR, value: /var/lib/nano/state }
+            - { name: NANO_HEARTBEAT_INTERVAL, value: "5" }
+            - { name: NANO_AGENTS_RUNTIME_ADDR, value: "nano-runtime:50050" }
+            - { name: HOME, value: /tmp }
+            - name: NANO_LLM_PROVIDER
+              valueFrom: { secretKeyRef: { name: nano-llm, key: provider, optional: true } }
+            - name: NANO_LLM_BASE_URL
+              valueFrom: { secretKeyRef: { name: nano-llm, key: base-url, optional: true } }
+            - name: NANO_LLM_MODEL
+              valueFrom: { secretKeyRef: { name: nano-llm, key: model, optional: true } }
+            - name: NANO_LLM_API_KEY
+              valueFrom: { secretKeyRef: { name: nano-llm, key: api-key, optional: true } }
+          ports:
+            - { name: grpc, containerPort: 50069 }
+          readinessProbe:
+            grpc: { port: 50069 }
+            periodSeconds: 5
+          livenessProbe:
+            grpc: { port: 50069 }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "2", memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: state, mountPath: /var/lib/nano }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  # Per-pod durable storage: the daemon journal (executions + events) and
+  # durable-object key/value storage live here and survive pod restarts.
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 1Gi }

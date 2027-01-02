@@ -1,14 +1,11 @@
 {
-  "outcome": "failure",
-  "exit_code": 1,
-  "task": "read-missing",
-  "error_code": "NOT_FOUND",
-  "retryable": false,
-  "attempts": 1,
-  "require_trace": [
-    "FAIL     read-missing  attempt=1 code=NOT_FOUND retryable=false",
-    "FAILED   read-missing",
-    "scheduler: stopping because a task failed"
-  ],
-  "forbid_trace": ["RETRY    read-missing"]
+  "plan": "FAILED",
+  "tasks": {
+    "read-missing": {
+      "state": "FAILED",
+      "attempts": 1,
+      "error": "NOT_FOUND",
+      "retryable": false
+    }
+  }
 }

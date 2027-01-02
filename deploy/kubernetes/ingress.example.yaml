@@ -1,0 +1,32 @@
+# Example: expose nano-api to a frontend through ingress-nginx.
+# Not part of the base kustomization; copy into an overlay and adjust.
+#
+# Before applying:
+#   kubectl -n nano create secret generic nano-api --from-literal=token=<random>
+#   set NANO_API_CORS_ORIGINS on the nano-api Deployment to your frontend origin
+#
+# SSE (/v1/plans/{id}/events) needs proxy buffering off and long read timeouts.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nano-api
+  namespace: nano
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [nano.example.com]
+      secretName: nano-api-tls
+  rules:
+    - host: nano.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: nano-api
+                port: { name: http }

@@ -1,0 +1,230 @@
+syntax = "proto3";
+
+package nano.runtime.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+import "nano/common/v1/common.proto";
+import "nano/service/v1/service.proto";
+
+// Runtime (scheduler + call plane) service used by the orchestrator.
+//
+// Submission is "set and forget": SubmitPlan returns as soon as the plan is
+// durably recorded. Execution continues regardless of whether any client is
+// connected; clients re-attach with Stream*Events(after_sequence) or poll
+// GetPlan.
+service RuntimeService {
+  rpc SubmitPlan(SubmitPlanRequest) returns (SubmitPlanResponse);
+  rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+
+  rpc GetPlan(GetPlanRequest) returns (PlanSnapshot);
+  rpc ListPlans(ListPlansRequest) returns (ListPlansResponse);
+  rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+
+  rpc ControlTask(ControlTaskRequest) returns (ControlTaskResponse);
+  rpc CancelPlan(CancelPlanRequest) returns (CancelPlanResponse);
+
+  rpc StreamPlanEvents(StreamPlanEventsRequest) returns (stream RuntimeEvent);
+  rpc StreamTaskEvents(StreamTaskEventsRequest) returns (stream RuntimeEvent);
+
+  // Service registry. Daemons may self-register; static/Kubernetes
+  // registrations come from runtime configuration.
+  rpc RegisterService(RegisterServiceRequest) returns (RegisterServiceResponse);
+  rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
+}
+
+enum PlanState {
+  PLAN_STATE_UNSPECIFIED = 0;
+  PLAN_STATE_RUNNING = 1;
+  PLAN_STATE_SUCCEEDED = 2;
+  PLAN_STATE_FAILED = 3;
+  PLAN_STATE_CANCELLED = 4;
+}
+
+message PlanTask {
+  string task_id = 1;
+  string service = 2;
+  string operation = 3;
+  google.protobuf.Struct arguments = 4;
+  repeated string depends_on = 5;
+  uint64 timeout_ms = 6;
+  uint32 retry_limit = 7;
+  // Optional explicit durable-object key; otherwise derived from the
+  // operation's object_key_argument, else the service default object.
+  string object_key = 8;
+}
+
+message PlanOptions {
+  // Zero means runtime default.
+  uint32 max_concurrency = 1;
+  // Stop launching new work after the first failure.
+  bool fail_fast = 2;
+  map<string, string> labels = 3;
+}
+
+message SubmitPlanRequest {
+  // Optional client-chosen ID. Resubmitting the same ID is idempotent.
+  string plan_id = 1;
+  repeated PlanTask tasks = 2;
+  PlanOptions options = 3;
+}
+
+message SubmitPlanResponse {
+  string plan_id = 1;
+  PlanState state = 2;
+  // False when the plan_id already existed (idempotent resubmission).
+  bool created = 3;
+}
+
+message SubmitTaskRequest {
+  string plan_id = 1;
+  PlanTask task = 2;
+}
+
+message SubmitTaskResponse {
+  string plan_id = 1;
+  string task_id = 2;
+  nano.common.v1.TaskState state = 3;
+}
+
+message TaskSnapshot {
+  string task_id = 1;
+  string service = 2;
+  string operation = 3;
+  nano.common.v1.TaskState state = 4;
+  uint32 attempt = 5;
+  google.protobuf.Struct output = 6;
+  repeated nano.common.v1.ArtifactRef artifacts = 7;
+  nano.common.v1.ErrorStatus error = 8;
+  repeated string depends_on = 9;
+  string object_key = 10;
+  string endpoint = 11;
+}
+
+message PlanSnapshot {
+  string plan_id = 1;
+  PlanState state = 2;
+  repeated TaskSnapshot tasks = 3;
+  int64 created_unix_ms = 4;
+  int64 updated_unix_ms = 5;
+  map<string, string> labels = 6;
+  uint64 last_sequence = 7;
+}
+
+message GetPlanRequest {
+  string plan_id = 1;
+}
+
+message ListPlansRequest {
+  uint32 limit = 1;
+  bool active_only = 2;
+}
+
+message ListPlansResponse {
+  repeated PlanSnapshot plans = 1;
+}
+
+message GetTaskRequest {
+  string plan_id = 1;
+  string task_id = 2;
+}
+
+message GetTaskResponse {
+  TaskSnapshot task = 1;
+}
+
+message ControlTaskRequest {
+  string plan_id = 1;
+  string task_id = 2;
+  nano.service.v1.ControlCommand command = 3;
+  string command_id = 4;
+  string reason = 5;
+}
+
+message ControlTaskResponse {
+  string task_id = 1;
+  string command_id = 2;
+  bool accepted = 3;
+  nano.common.v1.TaskState state = 4;
+  string message = 5;
+}
+
+message CancelPlanRequest {
+  string plan_id = 1;
+  string reason = 2;
+}
+
+message CancelPlanResponse {
+  string plan_id = 1;
+  bool accepted = 2;
+  PlanState state = 3;
+}
+
+message TaskStateEvent {
+  nano.common.v1.TaskState state = 1;
+  uint32 attempt = 2;
+  string message = 3;
+  nano.common.v1.ErrorStatus error = 4;
+  google.protobuf.Struct output = 5;
+  string endpoint = 6;
+}
+
+message PlanStateEvent {
+  PlanState state = 1;
+  string message = 2;
+}
+
+message RuntimeEvent {
+  string plan_id = 1;
+  // Monotonic per plan; use as the resume cursor.
+  uint64 sequence = 2;
+  string task_id = 3;
+  google.protobuf.Timestamp timestamp = 4;
+
+  oneof payload {
+    TaskStateEvent task_state = 10;
+    nano.service.v1.ExecutionEvent tool_event = 11;
+    PlanStateEvent plan_state = 12;
+  }
+}
+
+message StreamPlanEventsRequest {
+  string plan_id = 1;
+  uint64 after_sequence = 2;
+  // When false the stream ends after replaying stored events.
+  bool follow = 3;
+}
+
+message StreamTaskEventsRequest {
+  string plan_id = 1;
+  string task_id = 2;
+  uint64 after_sequence = 3;
+  bool follow = 4;
+}
+
+message RegisterServiceRequest {
+  string service = 1;
+  // gRPC endpoints, e.g. "http://10.0.0.5:50061". For sharded (durable
+  // object) services, list every replica in stable ordinal order.
+  repeated string endpoints = 2;
+  nano.service.v1.DescribeResponse descriptor = 3;
+}
+
+message RegisterServiceResponse {
+  bool accepted = 1;
+}
+
+message ListServicesRequest {}
+
+message ServiceEntry {
+  string service = 1;
+  repeated string endpoints = 2;
+  nano.service.v1.DescribeResponse descriptor = 3;
+  // "static", "registered", or "kubernetes".
+  string source = 4;
+}
+
+message ListServicesResponse {
+  repeated ServiceEntry services = 1;
+}

@@ -3,16 +3,15 @@
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import support
 from nano_orchestrator.llm import JsonLLMClient, load_llm_client
 from nano_orchestrator.planning import PlanningError, plan_request
 
-
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = support.ROOT
 SCHEDULING_FIXTURES = ROOT / "tests" / "fixtures" / "scheduling"
 EXECUTIONGRAPH_FIXTURES = ROOT / "tests" / "fixtures" / "executiongraph"
 EXECUTIONGRAPH_RESULTS = ROOT / "tests" / "results" / "executiongraph"
@@ -41,51 +40,11 @@ def discover_executiongraph_cases() -> list[str]:
 
 
 def run_scheduler(plan_json: str) -> tuple[int, str, str]:
-    cargo = shutil.which("cargo")
-
-    if cargo is None:
-        raise RuntimeError("cargo is not installed or not on PATH")
-
-    manifest = ROOT / "scheduler" / "Cargo.toml"
-    binary_name = "nano-scheduler.exe" if os.name == "nt" else "nano-scheduler"
-    binary = ROOT / "scheduler" / "target" / "debug" / binary_name
-
     print("Building Rust scheduler...", flush=True)
-
-    build = subprocess.run(
-        [
-            cargo,
-            "build",
-            "--quiet",
-            "--manifest-path",
-            str(manifest),
-        ],
-        text=True,
-        capture_output=True,
-        cwd=ROOT,
-        check=False,
-    )
-
-    if build.returncode != 0:
-        print(build.stdout, end="")
-        print(build.stderr, end="", file=sys.stderr)
-        raise RuntimeError("Rust scheduler build failed")
-
-    if not binary.is_file():
-        raise RuntimeError(
-            f"Rust scheduler binary was not produced: {binary}"
-        )
-
-    result = subprocess.run(
-        [str(binary)],
-        input=plan_json + "\n",
-        text=True,
-        capture_output=True,
-        cwd=ROOT,
-        check=False,
-        timeout=30,
-    )
-
+    try:
+        result = support.run_scheduler(plan_json)
+    except support.BuildError as exc:
+        raise RuntimeError(str(exc)) from exc
     return result.returncode, result.stdout, result.stderr
 
 
@@ -526,44 +485,11 @@ def run_executiongraph(
 
 
 def build_scheduler_for_observation() -> Path:
-    cargo = shutil.which("cargo")
-
-    if cargo is None:
-        raise RuntimeError("cargo is not installed or not on PATH")
-
-    manifest = ROOT / "scheduler" / "Cargo.toml"
-    binary_name = "nano-scheduler.exe" if os.name == "nt" else "nano-scheduler"
-    binary = ROOT / "scheduler" / "target" / "debug" / binary_name
-
     print("Building Rust scheduler...", flush=True)
-
-    build = subprocess.run(
-        [
-            cargo,
-            "build",
-            "--quiet",
-            "--manifest-path",
-            str(manifest),
-        ],
-        text=True,
-        capture_output=True,
-        cwd=ROOT,
-        check=False,
-    )
-
-    if build.returncode != 0:
-        raise RuntimeError(
-            "Rust scheduler build failed\n"
-            f"stdout:\n{build.stdout}\n"
-            f"stderr:\n{build.stderr}"
-        )
-
-    if not binary.is_file():
-        raise RuntimeError(
-            f"Rust scheduler binary was not produced: {binary}"
-        )
-
-    return binary
+    try:
+        return support.scheduler_binary()
+    except support.BuildError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def run_input(prompt: str) -> int:

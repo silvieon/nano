@@ -1,39 +1,21 @@
 [package]
 name = "nano-call-plane"
-version = "0.1.0"
-edition = "2021"
-
-[lib]
-name = "nano_call_plane"
-path = "src/lib.rs"
-
-[[bin]]
-name = "nano-call-plane"
-path = "src/main.rs"
+description = "gRPC transport for Nano: service registry, durable-object routing, and the daemon executor."
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
-async-trait = "0.1"
-bytes = "1"
-http = "1"
-prost = "0.13"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-scraper = "0.22"
-tokio = { version = "1", features = [
-    "macros",
-    "rt-multi-thread",
-    "sync",
-    "time",
-    "fs",
-    "net",
-] }
-tokio-stream = { version = "0.1", features = ["sync"] }
-tonic = { version = "0.12", features = ["transport"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-uuid = { version = "1", features = ["v4"] }
-
-[build-dependencies]
-tonic-build = "0.12"
-prost-build = "0.13"
+async-trait.workspace = true
+nano-proto.workspace = true
+nano-scheduler.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+uuid.workspace = true

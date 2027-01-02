@@ -1,0 +1,89 @@
+# nano-schedule: scheduled tasks. When one is due it submits a plan with an agents.run task.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nano-schedule
+  labels:
+    app.kubernetes.io/name: nano-schedule
+spec:
+  # Headless: every pod gets a stable DNS name
+  # (nano-schedule-<ordinal>.nano-schedule.nano.svc.cluster.local), which is how
+  # the runtime addresses each durable-object shard directly.
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app.kubernetes.io/name: nano-schedule
+  ports:
+    - name: grpc
+      port: 50071
+      targetPort: grpc
+      appProtocol: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nano-schedule
+spec:
+  serviceName: nano-schedule
+  replicas: 1   # it keeps the time: two would run everything twice
+  # Shards are independent; start/stop them in parallel.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nano-schedule
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nano-schedule
+        app.kubernetes.io/component: tool-daemon
+        nano.dev/daemon: "true"
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: daemon
+          image: nano/daemons
+          args: ["-m", "nano_schedule"]
+          env:
+            - { name: NANO_DAEMON_ADDR, value: "0.0.0.0:50071" }
+            - { name: NANO_DAEMON_STATE_DIR, value: /var/lib/nano/state }
+            - { name: NANO_HEARTBEAT_INTERVAL, value: "5" }
+            - { name: NANO_SCHEDULE_RUNTIME_ADDR, value: "nano-runtime:50050" }
+            - { name: TZ, value: Etc/UTC }   # scheduled times are in this time zone
+            - { name: HOME, value: /tmp }
+          ports:
+            - { name: grpc, containerPort: 50071 }
+          readinessProbe:
+            grpc: { port: 50071 }
+            periodSeconds: 5
+          livenessProbe:
+            grpc: { port: 50071 }
+            periodSeconds: 15
+            failureThreshold: 4
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: "1", memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: state, mountPath: /var/lib/nano }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  # Per-pod durable storage: the daemon journal (executions + events) and
+  # durable-object key/value storage live here and survive pod restarts.
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 1Gi }

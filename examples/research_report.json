@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "search",
+      "service": "web-search",
+      "operation": "search",
+      "arguments": {"query": "PETG first layer adhesion tips", "max_results": 5},
+      "retry_limit": 2
+    },
+    {
+      "id": "fetch-top",
+      "service": "web-search",
+      "operation": "fetch",
+      "arguments": {"url": {"ref": "search", "field": "candidates.0"}, "max_chars": 4000},
+      "depends_on": ["search"],
+      "retry_limit": 2
+    },
+    {
+      "id": "report",
+      "service": "document",
+      "operation": "compose",
+      "arguments": {
+        "title": "PETG first-layer notes",
+        "sections": [
+          {"heading": "Sources", "content": {"ref": "search", "field": "candidates"}},
+          {"heading": "Top result", "content": {"ref": "fetch-top", "field": "text"}}
+        ]
+      },
+      "depends_on": ["search", "fetch-top"]
+    },
+    {
+      "id": "save",
+      "service": "filesystem",
+      "operation": "write",
+      "arguments": {"path": "reports/petg.md", "content": {"ref": "report", "field": "markdown"}},
+      "depends_on": ["report"]
+    }
+  ]
+}

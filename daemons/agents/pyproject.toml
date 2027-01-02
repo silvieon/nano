@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nano-agents-daemon"
+version = "0.1.0"
+description = "Nano sub-agents: research, install and do a whole job in the background"
+requires-python = ">=3.12"
+dependencies = ["nano-daemon-sdk", "nano-orchestrator"]
+
+[project.scripts]
+nano-agents-daemon = "nano_agents.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

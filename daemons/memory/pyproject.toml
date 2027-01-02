@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nano-memory-daemon"
+version = "0.2.0"
+description = "Nano memory daemon: durable, categorized long-term memory"
+requires-python = ">=3.11"
+dependencies = ["nano-daemon-sdk"]
+
+[project.scripts]
+nano-memory-daemon = "nano_memory.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nano-proto",
+    "scheduler",
+    "call-plane",
+    "event-store",
+    "runtime",
+    "tools/echo-daemon",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+async-trait = "0.1"
+futures = "0.3"
+prost = "0.13"
+prost-types = "0.13"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = "0.7"
+toml = "0.8"
+tonic = "0.12"
+tonic-build = "0.12"
+tonic-health = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+nano-proto = { path = "crates/nano-proto" }
+nano-scheduler = { path = "scheduler" }
+nano-call-plane = { path = "call-plane" }
+nano-event-store = { path = "event-store" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

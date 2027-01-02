@@ -1,0 +1,14 @@
+[package]
+name = "nano-event-store"
+description = "Append-only SQLite event store and plan/task snapshot persistence for the Nano runtime."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nano-proto.workspace = true
+prost.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

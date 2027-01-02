@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nano-fs-daemon"
+version = "0.2.0"
+description = "Nano filesystem daemon: sandboxed local file operations and opt-in local<->remote transfer"
+requires-python = ">=3.11"
+dependencies = ["nano-daemon-sdk", "httpx>=0.27"]
+
+[project.optional-dependencies]
+sftp = ["paramiko>=3.4"]
+
+[project.scripts]
+nano-fs-daemon = "nano_fs.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

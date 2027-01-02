@@ -1,0 +1,69 @@
+syntax = "proto3";
+
+package nano.common.v1;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/struct.proto";
+
+// Large payloads travel as references, never as repeated inline bytes.
+message ArtifactRef {
+  string artifact_id = 1;
+  string uri = 2;
+  string mime_type = 3;
+  uint64 size_bytes = 4;
+  string sha256 = 5;
+}
+
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_ACCEPTED = 1;
+  TASK_STATE_RUNNING = 2;
+  TASK_STATE_PAUSED = 3;
+  TASK_STATE_SUCCEEDED = 4;
+  TASK_STATE_FAILED = 5;
+  TASK_STATE_CANCELLED = 6;
+  // Runtime-only states (never emitted by daemons).
+  TASK_STATE_PENDING = 7;   // waiting on dependencies
+  TASK_STATE_READY = 8;     // dependencies satisfied, waiting for a slot
+  TASK_STATE_SKIPPED = 9;   // an upstream dependency failed or was cancelled
+}
+
+enum FailureClass {
+  FAILURE_CLASS_UNSPECIFIED = 0;
+  FAILURE_CLASS_TRANSIENT = 1;
+  FAILURE_CLASS_PERMANENT = 2;
+  FAILURE_CLASS_TIMEOUT = 3;
+  FAILURE_CLASS_CANCELLED = 4;
+  FAILURE_CLASS_INVALID_INPUT = 5;
+  FAILURE_CLASS_UNAVAILABLE = 6;
+  FAILURE_CLASS_RESOURCE = 7;
+}
+
+message ErrorStatus {
+  string code = 1;
+  string message = 2;
+  FailureClass failure_class = 3;
+  bool retryable = 4;
+  map<string, string> details = 5;
+}
+
+message TaskStatus {
+  TaskState state = 1;
+  uint32 attempt = 2;
+  double progress = 3;
+  string phase = 4;
+  string message = 5;
+  google.protobuf.Timestamp timestamp = 6;
+}
+
+message TaskOutput {
+  // Arbitrary structured result owned by the tool.
+  // Large payloads should be represented by artifacts instead.
+  google.protobuf.Struct value = 1;
+  repeated ArtifactRef artifacts = 2;
+}
+
+message TaskInput {
+  google.protobuf.Struct arguments = 1;
+  repeated ArtifactRef artifacts = 2;
+}
